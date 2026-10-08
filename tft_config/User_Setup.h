@@ -14,6 +14,8 @@
 #define LOAD_GLCD
 #define LOAD_FONT2
 #define LOAD_FONT4
+#define LOAD_FONT8            // big clock digits
+#define LOAD_GFXFF           // FreeSans fonts used throughout
 #define SMOOTH_FONT
 
 #define SPI_FREQUENCY       27000000

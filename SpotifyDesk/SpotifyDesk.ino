@@ -26,11 +26,55 @@
 
 TFT_eSPI tft;
 
+// Defined up here because the Arduino build declares functions that use them
+// near the top of the file
+struct Account {  // a signed-in Spotify account
+  String id, name, refresh, access;
+  uint32_t fetchedAt = 0, ttl = 0;
+  bool profileTried = false;
+};
+uint32_t pausedSince = 0;  // idle screen
+bool clockShown = false;
+int clockMinute = -1;
+
 // Two layouts, switched at runtime: a short press cycles now playing, then the
 // GIF page, then both again in the other orientation. applyLayout() sets these.
 // Landscape, 480x320: art on the left, text on the right.
 // Portrait, 320x480: text on top, art along the bottom.
 bool landscape = true;
+// Set from the settings page (http://deskplayer.local) and kept in flash
+bool startOnGif = false;       // show the GIF page after starting up
+bool cycleOrientation = true;  // the button also flips orientation after the GIF page
+bool scrollTitles = true;      // long titles scroll; otherwise they're cut off with "..."
+bool showProgress = true;      // progress bar on the landscape now-playing page
+bool syncGifToBpm = true;      // GIF dances at the song's tempo, with beat dots
+bool autoSwitch = false;       // show whichever saved Spotify account is playing
+bool tintBackground = true;    // now-playing background takes the album art's colour
+bool showWaveBars = true;      // animated wave under the song
+bool idleClock = true;         // clock when nothing has played for a while
+bool use24h = false;
+int tzIndex = 4;               // TIME_ZONES entry; Eastern by default
+
+struct TimeZone {
+  const char* label;
+  const char* posix;  // TZ rule, so daylight saving switches by itself
+};
+const TimeZone TIME_ZONES[] = {
+    {"Hawaii", "HST10"},
+    {"Alaska", "AKST9AKDT,M3.2.0,M11.1.0"},
+    {"Pacific (Los Angeles)", "PST8PDT,M3.2.0,M11.1.0"},
+    {"Mountain (Denver)", "MST7MDT,M3.2.0,M11.1.0"},
+    {"Eastern (New York)", "EST5EDT,M3.2.0,M11.1.0"},
+    {"Central (Chicago)", "CST6CDT,M3.2.0,M11.1.0"},
+    {"Arizona", "MST7"},
+    {"UK (London)", "GMT0BST,M3.5.0/1,M10.5.0"},
+    {"Central Europe (Paris, Berlin)", "CET-1CEST,M3.5.0,M10.5.0/3"},
+    {"India", "IST-5:30"},
+    {"Japan", "JST-9"},
+    {"Australia East (Sydney)", "AEST-10AEDT,M10.1.0,M4.1.0/3"},
+    {"UTC", "UTC0"},
+};
+const int TIME_ZONE_COUNT = sizeof(TIME_ZONES) / sizeof(TIME_ZONES[0]);
 const int LANDSCAPE_ROTATION = 1;  // use 3 if landscape is upside down
 const int PORTRAIT_ROTATION = 2;   // use 0 if portrait is upside down
 const int ART_SIZE = 300, WAVE_H = 18, BAR_W = 6, BAR_GAP = 4, MAX_BARS = 32;
@@ -63,7 +107,7 @@ void applyLayout() {
 }
 
 const uint32_t WAVE_FRAME_MS = 80;
-const uint32_t POLL_MS = 5000;
+const uint32_t POLL_MS = 3000;  // also polls right after a song should end
 const uint16_t TOUCH_Z_MIN = 600;  // raw touch pressure that counts as a tap
 // The ESP32's BOOT button (GPIO 0) switches pages, for when touch isn't wired.
 // Held for 1.5 s it shows the Spotify account page; held during boot, it adds a
@@ -86,7 +130,14 @@ const int PORTAL_TIMEOUT_S = 180;
 // this board. Must be listed under Redirect URIs in the Spotify app's settings.
 const char* SPOTIFY_REDIRECT = "https://natung15.github.io/Phoneweight/callback.html";
 Preferences prefs;
-String refreshToken;  // from the Spotify sign-in page, kept in flash
+// Spotify accounts: up to MAX_ACCOUNTS stay signed in, and one is shown at a
+// time. Only spotifyTask changes them; the settings page asks through
+// pendingUse and pendingRemove.
+const int MAX_ACCOUNTS = 5;
+Account accounts[MAX_ACCOUNTS];
+int accountCount = 0, activeAccount = 0;
+volatile int pendingUse = -1, pendingRemove = -1;
+volatile bool activePlaying = false;  // the shown account is playing right now
 
 // Every network set up through the portal is kept (newest first, oldest dropped
 // past MAX_NETWORKS), and the board joins whichever of them is in range
@@ -95,8 +146,7 @@ String savedSsid[MAX_NETWORKS], savedPass[MAX_NETWORKS];
 int savedCount = 0;
 WiFiMulti wifiMulti;
 
-String accessToken;
-uint32_t tokenFetchedAt = 0, tokenTtlMs = 0;
+bool nothingShown = false;  // the "Nothing playing" screen is up
 String currentArtUrl, lastInfo, bpmKey;
 String curTitle, curArtist;  // shared with the GIF page; guarded by tftLock
 // Playback position, for the progress bar (landscape)
@@ -116,6 +166,7 @@ struct {
 const int MARQUEE_GAP = 60, MARQUEE_PAUSE_MS = 3000, MARQUEE_STEP_MS = 20;
 volatile bool isPlaying = false, showWave = false;
 volatile int bpm = 0;  // 0 = unknown
+volatile bool bpmPending = false;  // looking up the current song's tempo
 uint32_t lastFrame = 0;
 uint8_t barH[MAX_BARS];  // height each bar is currently drawn at
 bool touchOk = false;
@@ -259,11 +310,32 @@ void rememberNetwork(const String& ssid, const String& pass) {
   for (int i = 0; i < n; i++) {
     savedSsid[i] = ssids[i];
     savedPass[i] = passes[i];
-    prefs.putString(("ssid" + String(i)).c_str(), ssids[i]);
-    prefs.putString(("pass" + String(i)).c_str(), passes[i]);
   }
-  prefs.putUChar("nets", n);
+  saveNetworks();
   Serial.printf("Saved Wi-Fi network %s (%d saved)\n", ssid.c_str(), n);
+}
+
+void saveNetworks() {
+  for (int i = 0; i < savedCount; i++) {
+    prefs.putString(("ssid" + String(i)).c_str(), savedSsid[i]);
+    prefs.putString(("pass" + String(i)).c_str(), savedPass[i]);
+  }
+  prefs.putUChar("nets", savedCount);
+}
+
+// From the settings page. Takes effect from the next start-up, since WiFiMulti
+// can't drop a network it was given.
+void forgetNetwork(int i) {
+  if (i < 0 || i >= savedCount) return;
+  Serial.printf("Forgetting Wi-Fi network %s\n", savedSsid[i].c_str());
+  for (int j = i; j < savedCount - 1; j++) {
+    savedSsid[j] = savedSsid[j + 1];
+    savedPass[j] = savedPass[j + 1];
+  }
+  savedCount--;
+  prefs.remove(("ssid" + String(savedCount)).c_str());
+  prefs.remove(("pass" + String(savedCount)).c_str());
+  saveNetworks();
 }
 
 void restartAfterTimeout() {
@@ -273,8 +345,87 @@ void restartAfterTimeout() {
   ESP.restart();
 }
 
-// Swap the one-time code from Spotify's sign-in page for a refresh token
-bool exchangeAuthCode(const String& code) {
+bool hasAccount() {
+  return accountCount > 0;
+}
+
+Account& active() {
+  return accounts[activeAccount];
+}
+
+void saveAccounts() {
+  for (int i = 0; i < accountCount; i++) {
+    prefs.putString(("acid" + String(i)).c_str(), accounts[i].id);
+    prefs.putString(("acnm" + String(i)).c_str(), accounts[i].name);
+    prefs.putString(("acrt" + String(i)).c_str(), accounts[i].refresh);
+  }
+  prefs.putUChar("accts", accountCount);
+  prefs.putUChar("active", activeAccount);
+}
+
+void loadAccounts() {
+  accountCount = min((int)prefs.getUChar("accts", 0), MAX_ACCOUNTS);
+  for (int i = 0; i < accountCount; i++) {
+    accounts[i].id = prefs.getString(("acid" + String(i)).c_str(), "");
+    accounts[i].name = prefs.getString(("acnm" + String(i)).c_str(), "");
+    accounts[i].refresh = prefs.getString(("acrt" + String(i)).c_str(), "");
+  }
+  activeAccount = min((int)prefs.getUChar("active", 0), max(accountCount - 1, 0));
+  // Older firmware kept one token under "refresh"; it becomes the first account
+  String legacy = prefs.getString("refresh", "");
+#ifdef SPOTIFY_REFRESH_TOKEN  // one-time seed: flash once with it in secrets.h, then remove it
+  if (legacy.isEmpty() && !accountCount) legacy = SPOTIFY_REFRESH_TOKEN;
+#endif
+  if (legacy.length() && !accountCount) {
+    accounts[0].refresh = legacy;
+    accountCount = 1;
+    activeAccount = 0;
+    saveAccounts();
+    Serial.println("Moved the saved Spotify token into the account list");
+  }
+  if (legacy.length()) prefs.remove("refresh");
+  Serial.printf("%d Spotify account(s)\n", accountCount);
+}
+
+// A newly signed-in account: replaces the same person's old entry, otherwise
+// it's added. Returns its index, or -1 when the list is full.
+int addAccount(const Account& a) {
+  int i = 0;
+  while (i < accountCount && !(a.id.length() && accounts[i].id == a.id)) i++;
+  if (i == MAX_ACCOUNTS) return -1;
+  accounts[i] = a;
+  if (i == accountCount) accountCount++;
+  saveAccounts();
+  return i;
+}
+
+void activateAccount(int i) {
+  if (i < 0 || i >= accountCount) return;
+  activeAccount = i;
+  prefs.putUChar("active", i);
+  bpmKey = "";  // drop the old account's song so everything redraws
+  forceRedraw = true;
+  activePlaying = false;
+  Serial.printf("Showing Spotify account %s\n", accounts[i].name.c_str());
+}
+
+void removeAccount(int i) {
+  if (i < 0 || i >= accountCount) return;
+  bool wasActive = i == activeAccount;
+  Serial.printf("Removing Spotify account %s\n", accounts[i].name.c_str());
+  for (int j = i; j < accountCount - 1; j++) accounts[j] = accounts[j + 1];
+  accountCount--;
+  accounts[accountCount] = Account();
+  for (const char* key : {"acid", "acnm", "acrt"}) prefs.remove((key + String(accountCount)).c_str());
+  if (activeAccount > i) activeAccount--;
+  if (activeAccount >= accountCount) activeAccount = 0;
+  saveAccounts();
+  if (!hasAccount()) showAccountPage();  // back to the sign-in QR code
+  else if (wasActive) activateAccount(activeAccount);
+}
+
+// Swap the one-time code from Spotify's sign-in page for tokens
+bool exchangeAuthCode(const String& code, Account& out) {
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
@@ -290,18 +441,17 @@ bool exchangeAuthCode(const String& code) {
     Serial.printf("Spotify sign-in failed: %d %s\n", status, body.c_str());
     return false;
   }
-  refreshToken = doc["refresh_token"].as<String>();
-  prefs.putString("refresh", refreshToken);
-  accessToken = doc["access_token"].as<String>();
-  tokenTtlMs = (doc["expires_in"] | 3600) * 1000UL - 60000;
-  tokenFetchedAt = millis();
-  Serial.println("Signed in to Spotify; saved the refresh token");
+  out.refresh = doc["refresh_token"].as<String>();
+  out.access = doc["access_token"].as<String>();
+  out.ttl = (doc["expires_in"] | 3600) * 1000UL - 60000;
+  out.fetchedAt = millis();
+  Serial.println("Signed in to Spotify");
   return true;
 }
 
 // Takes the address Spotify's sign-in ended on (with ?code=), or a refresh
-// token. Returns what went wrong, or "" once a new account is saved.
-String applySpotifyEntry(String entry) {
+// token, and fills in out. Returns what went wrong, or "" when it worked.
+String applySpotifyEntry(String entry, Account& out) {
   entry.trim();
   if (entry.isEmpty()) return "Paste the address first";
   if (entry.indexOf("error=") >= 0) return "Spotify sign-in was cancelled";
@@ -312,12 +462,10 @@ String applySpotifyEntry(String entry) {
     if (stop >= 0) code = code.substring(0, stop);
     stop = code.indexOf('#');
     if (stop >= 0) code = code.substring(0, stop);
-    return exchangeAuthCode(code) ? "" : "Spotify sign-in failed. Tap Sign in again for a new address";
+    return exchangeAuthCode(code, out) ? "" : "Spotify sign-in failed. Tap Sign in again for a new address";
   }
   if (entry.startsWith("http")) return "That address has no Spotify sign-in code";
-  refreshToken = entry;
-  prefs.putString("refresh", refreshToken);
-  Serial.println("Saved new Spotify refresh token");
+  out.refresh = entry;
   return "";
 }
 
@@ -342,15 +490,15 @@ String spotifyPage(const String& message) {
       "summary{margin-top:28px;color:#aaa}"
       "textarea{width:100%;box-sizing:border-box;height:90px;font-size:15px;border-radius:8px;padding:8px}"
       ".err{background:#5a1d1d;padding:10px;border-radius:8px}</style></head><body>"
-      "<h2>Connect Spotify</h2>";
+      "<p><a href='/' style='color:#1DB954'>&larr; Settings</a></p><h2>Connect Spotify</h2>";
   if (message.length()) page += "<p class='err'>" + htmlEscape(message) + "</p>";
-  if (refreshToken.length()) page += "<p>This display already has a Spotify account. Signing in here replaces it.</p>";
+  if (hasAccount()) page += "<p>This adds another account. Switch between them in Settings.</p>";
   page +=
       "<p>Tap the button, sign in, and tap <b>Agree</b>. You'll come straight back here.</p>"
       "<a class='btn' href='" + signInUrl + "'>Sign in to Spotify</a>"
       "<details><summary>Didn't come back?</summary>"
       "<p>Copy the text from the \"Almost done\" page (or its whole address) and paste it here:</p>"
-      "<form method='post' action='/'><textarea name='code' autocapitalize='none' autocorrect='off' "
+      "<form method='post' action='/spotify'><textarea name='code' autocapitalize='none' autocorrect='off' "
       "placeholder='https://...callback.html?code=...'></textarea>"
       "<p><button class='btn' type='submit'>Finish</button></p></form></details>";
   return page + "</body></html>";
@@ -369,7 +517,239 @@ const char* PAGE_STYLE =
     "<meta name='viewport' content='width=device-width,initial-scale=1'><body style='font-family:"
     "-apple-system,sans-serif;max-width:480px;margin:auto;padding:16px;background:#121212;color:#eee'>";
 
+uint32_t restartAt = 0;
+
+// Spotify display name and user ID, which tells accounts apart. Runs on spotifyTask.
+void fetchProfile(Account& a) {
+  a.profileTried = true;
+  if (!ensureToken(a)) return;
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.begin(client, "https://api.spotify.com/v1/me");
+  http.addHeader("Authorization", "Bearer " + a.access);
+  if (http.GET() == 200) {
+    JsonDocument filter;
+    filter["display_name"] = true;
+    filter["id"] = true;
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString(), DeserializationOption::Filter(filter))) {
+      a.id = doc["id"] | "";
+      String name = doc["display_name"] | "";
+      a.name = name.length() ? name : a.id;
+    }
+  }
+  http.end();
+}
+
+String toggleRow(const char* name, const char* label, const char* hint, bool on) {
+  return String("<label class='row'><span>") + label + "<small>" + hint + "</small></span><input type='checkbox' name='" +
+         name + "'" + (on ? " checked" : "") + "><i></i></label>";
+}
+
+String choiceRow(const char* name, const char* label, const char* a, const char* aLabel, const char* b,
+                 const char* bLabel, bool aOn) {
+  return String("<div class='row'><span>") + label + "</span><div class='seg'>" + "<label><input type='radio' name='" +
+         name + "' value='" + a + "'" + (aOn ? " checked" : "") + "><b>" + aLabel + "</b></label>" +
+         "<label><input type='radio' name='" + name + "' value='" + b + "'" + (aOn ? "" : " checked") + "><b>" +
+         bLabel + "</b></label></div></div>";
+}
+
+String settingsPage(const String& notice) {
+  String page =
+      "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>DeskPlayer</title><style>"
+      "body{font-family:-apple-system,system-ui,sans-serif;max-width:480px;margin:auto;padding:16px;background:#121212;color:#eee}"
+      "h1{font-size:26px;margin:4px 0 18px}h3{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#888;margin:26px 4px 8px}"
+      ".card{background:#1e1e1e;border-radius:14px;overflow:hidden}"
+      ".row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-top:1px solid #2a2a2a}"
+      ".card>.row:first-child,.card>form:first-child .row{border-top:0}"
+      ".row small{display:block;color:#888;font-size:13px;margin-top:2px}"
+      "input[type=checkbox]{display:none}i{flex:none;width:46px;height:28px;border-radius:14px;background:#444;position:relative;transition:.2s}"
+      "i:after{content:'';position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:.2s}"
+      "input:checked+i{background:#1DB954}input:checked+i:after{left:21px}"
+      ".seg{display:flex;background:#2a2a2a;border-radius:10px;padding:3px}.seg input{display:none}"
+      ".seg b{display:block;padding:7px 12px;border-radius:8px;font-weight:600;font-size:14px;color:#aaa}"
+      ".seg input:checked+b{background:#1DB954;color:#000}"
+      ".btn{display:block;text-align:center;padding:13px;border-radius:24px;font-weight:700;text-decoration:none;"
+      "background:#1DB954;color:#000;border:0;font-size:16px;width:100%}"
+      ".ghost{background:#2a2a2a;color:#eee}.small{width:auto;padding:7px 14px;font-size:14px}"
+      ".toast{background:#1DB954;color:#000;padding:10px 14px;border-radius:10px;font-weight:600}"
+      ".muted{color:#888}.on{color:#1DB954!important}.acts{display:flex;gap:8px}"
+      "select{background:#2a2a2a;color:#eee;border:0;border-radius:8px;padding:8px;font-size:14px;max-width:55%}"
+      "</style></head><body><h1>DeskPlayer</h1>";
+  if (notice.length()) page += "<p class='toast'>" + htmlEscape(notice) + "</p>";
+
+  // Spotify accounts: one row each, with Use and Remove
+  page += "<h3>Spotify accounts</h3><div class='card'>";
+  int showing = pendingUse >= 0 ? (int)pendingUse : activeAccount;
+  for (int i = 0; i < accountCount; i++) {
+    String name = accounts[i].name.length() ? htmlEscape(accounts[i].name) : String("Spotify account");
+    page += "<div class='row'><span>" + name + (i == showing ? "<small class='on'>On screen</small>" : "") +
+            "</span><span class='acts'>";
+    if (i != showing)
+      page += "<form method='post' action='/account'><input type='hidden' name='use' value='" + String(i) +
+              "'><button class='btn small'>Use</button></form>";
+    page += "<form method='post' action='/account' onsubmit=\"return confirm('Remove " + name +
+            "?')\"><input type='hidden' name='remove' value='" + String(i) +
+            "'><button class='btn ghost small'>Remove</button></form></span></div>";
+  }
+  if (!hasAccount())
+    page += "<div class='row'><span>Not connected<small>Sign in so the display can show what's playing</small></span>"
+            "<a class='btn small' href='/spotify'>Sign in</a></div>";
+  else if (accountCount < MAX_ACCOUNTS)
+    page += "<div class='row'><span class='muted'>Someone else</span><a class='btn ghost small' href='/spotify'>"
+            "+ Add account</a></div>";
+  page += "</div>";
+
+  // Everything else: one form, saved as soon as anything changes
+  page += "<form id='s' method='post' action='/settings'><div class='card' style='margin-top:10px'>";
+  page += toggleRow("auto", "Auto-switch accounts", "Show whoever is playing right now", autoSwitch);
+  page += "</div><h3>Display</h3><div class='card'>";
+  page += choiceRow("orientation", "Orientation", "landscape", "Landscape", "portrait", "Portrait", landscape);
+  page += choiceRow("start", "Start on", "playing", "Now playing", "gif", "Dancing GIF", !startOnGif);
+  page += toggleRow("cycle", "Button flips orientation", "Short press goes through both layouts", cycleOrientation);
+  page += "</div><h3>Now playing</h3><div class='card'>";
+  page += toggleRow("scroll", "Scroll long titles", "Otherwise they're cut off", scrollTitles);
+  page += toggleRow("progress", "Progress bar", "Landscape only", showProgress);
+  page += toggleRow("tint", "Album colour background", "Otherwise plain black", tintBackground);
+  page += toggleRow("wave", "Sound wave", "The moving bars under the song", showWaveBars);
+  page += "</div><h3>Dancing GIF</h3><div class='card'>";
+  page += toggleRow("sync", "Dance to the beat", "Match the song's BPM, with beat dots", syncGifToBpm);
+  page += "</div><h3>When idle</h3><div class='card'>";
+  page += toggleRow("clock", "Show a clock", "After 5 minutes paused, or when nothing's playing", idleClock);
+  page += toggleRow("h24", "24-hour time", "", use24h);
+  page += "<label class='row'><span>Time zone</span><select name='tz'>";
+  for (int i = 0; i < TIME_ZONE_COUNT; i++)
+    page += "<option value='" + String(i) + "'" + (i == tzIndex ? " selected" : "") + ">" + TIME_ZONES[i].label +
+            "</option>";
+  page += "</select></label>";
+  page += "</div><noscript><p><button class='btn'>Save</button></p></noscript></form>";
+
+  // Wi-Fi
+  page += "<h3>Wi-Fi</h3><div class='card'>";
+  for (int i = 0; i < savedCount; i++) {
+    bool current = WiFi.SSID() == savedSsid[i];
+    page += "<form method='post' action='/forget' class='row'><span>" + htmlEscape(savedSsid[i]) +
+            (current ? "<small>Connected</small>" : "") + "</span><input type='hidden' name='i' value='" + String(i) +
+            "'><button class='btn ghost small'>Forget</button></form>";
+  }
+  page += "<div class='row muted'><small>To add a network, restart the display and hold BOOT while it says "
+          "\"Hold BOOT now\".</small></div></div>";
+
+  // Device
+  page += "<h3>Device</h3><div class='card'><div class='row'><span>Address<small>" + WiFi.localIP().toString() +
+          " &middot; deskplayer.local</small></span></div>"
+          "<form method='post' action='/restart' class='row' onsubmit=\"return confirm('Restart the display?')\">"
+          "<span>Restart</span><button class='btn ghost small'>Restart</button></form></div>";
+
+  page += "<script>document.querySelectorAll('#s input,#s select').forEach(function(e){e.onchange=function(){e.form.submit()}})"
+          "</script></body></html>";
+  return page;
+}
+
+// Redraw whatever page is showing after the layout changes. Caller holds tftLock.
+void redrawPage() {
+  stopLoading();
+  marquee.on = false;
+  if (page == PAGE_GIF) {
+    closeGif();  // reopening places the GIF for the new layout
+    if (openGif(gifDraw)) {
+      drawGifPage();
+      nextFrameAt = millis();
+    } else {
+      page = PAGE_NOW_PLAYING;
+    }
+  } else if (page == PAGE_ACCOUNT) {
+    drawAccountPage();
+  }
+  if (page == PAGE_NOW_PLAYING) {
+    tft.fillScreen(panelBg);
+    forceRedraw = true;
+  }
+}
+
+void applySettingsForm() {
+  bool newLandscape = server.arg("orientation") != "portrait";
+  startOnGif = server.arg("start") == "gif";
+  cycleOrientation = server.hasArg("cycle");
+  scrollTitles = server.hasArg("scroll");
+  showProgress = server.hasArg("progress");
+  syncGifToBpm = server.hasArg("sync");
+  autoSwitch = server.hasArg("auto");
+  tintBackground = server.hasArg("tint");
+  showWaveBars = server.hasArg("wave");
+  idleClock = server.hasArg("clock");
+  use24h = server.hasArg("h24");
+  int tz = constrain((int)server.arg("tz").toInt(), 0, TIME_ZONE_COUNT - 1);
+  if (tz != tzIndex) {
+    tzIndex = tz;
+    setenv("TZ", TIME_ZONES[tzIndex].posix, 1);
+    tzset();
+  }
+  prefs.putBool("auto", autoSwitch);
+  prefs.putBool("tint", tintBackground);
+  prefs.putBool("wave", showWaveBars);
+  prefs.putBool("clock", idleClock);
+  prefs.putBool("h24", use24h);
+  prefs.putUChar("tz", tzIndex);
+  clockMinute = -1;  // redraw the clock in the new format
+  prefs.putBool("landscape", newLandscape);
+  prefs.putBool("startGif", startOnGif);
+  prefs.putBool("cycle", cycleOrientation);
+  prefs.putBool("scroll", scrollTitles);
+  prefs.putBool("progress", showProgress);
+  prefs.putBool("sync", syncGifToBpm);
+
+  xSemaphoreTake(tftLock, portMAX_DELAY);
+  if (newLandscape != landscape) {
+    landscape = newLandscape;
+    applyLayout();
+    redrawPage();
+  } else if (page == PAGE_NOW_PLAYING) {
+    forceRedraw = true;  // titles and progress bar
+  } else if (page == PAGE_GIF) {
+    gifPageDirty = true;  // beat dots
+  }
+  xSemaphoreGive(tftLock);
+  xTaskNotifyGive(spotifyTaskHandle);
+  Serial.println("Settings saved");
+}
+
 void setupWebServer() {
+  server.on("/settings", HTTP_POST, []() {
+    applySettingsForm();
+    server.sendHeader("Location", "/?saved=1");
+    server.send(303);
+  });
+  server.on("/account", HTTP_POST, []() {
+    // spotifyTask makes the change, since it's the one using the tokens
+    if (server.hasArg("remove")) pendingRemove = server.arg("remove").toInt();
+    else if (server.hasArg("use")) pendingUse = server.arg("use").toInt();
+    xTaskNotifyGive(spotifyTaskHandle);
+    server.sendHeader("Location", server.hasArg("remove") ? "/?removed=1" : "/?switched=1");
+    server.send(303);
+  });
+  server.on("/forget", HTTP_POST, []() {
+    forgetNetwork(server.arg("i").toInt());
+    server.sendHeader("Location", "/?forgot=1");
+    server.send(303);
+  });
+  server.on("/restart", HTTP_POST, []() {
+    server.send(200, "text/html", String(PAGE_STYLE) + "<h2>Restarting...</h2><p>Give it about 20 seconds, then "
+                                                       "<a href='/' style='color:#1DB954'>reload</a>.</p>");
+    restartAt = millis() + 500;
+  });
+  server.on("/spotify", HTTP_GET, []() { server.send(200, "text/html", spotifyPage("")); });
+  server.on("/spotify", HTTP_POST, []() {
+    if (signIn != SIGNIN_PENDING) {
+      signInEntry = server.arg("code");
+      signIn = SIGNIN_PENDING;
+      xTaskNotifyGive(spotifyTaskHandle);
+    }
+    server.sendHeader("Location", "/wait");
+    server.send(303);
+  });
   server.on("/", HTTP_GET, []() {
     // Back from Spotify via docs/callback.html with ?code= or ?error=
     if (server.hasArg("error")) {
@@ -384,16 +764,12 @@ void setupWebServer() {
       server.send(303);
       return;
     }
-    server.send(200, "text/html", spotifyPage(""));
-  });
-  server.on("/", HTTP_POST, []() {
-    if (signIn != SIGNIN_PENDING) {
-      signInEntry = server.arg("code");
-      signIn = SIGNIN_PENDING;
-      xTaskNotifyGive(spotifyTaskHandle);
-    }
-    server.sendHeader("Location", "/wait");
-    server.send(303);
+    String notice = server.hasArg("saved")      ? "Saved"
+                    : server.hasArg("forgot")   ? "Network forgotten"
+                    : server.hasArg("switched") ? "Switching account..."
+                    : server.hasArg("removed")  ? "Account removed"
+                                                : "";
+    server.send(200, "text/html", settingsPage(notice));
   });
   server.on("/wait", []() {
     if (signIn == SIGNIN_PENDING) {
@@ -402,7 +778,8 @@ void setupWebServer() {
       server.send(200, "text/html", spotifyPage(signInError));
     } else {
       server.send(200, "text/html", String(PAGE_STYLE) + "<h2>Done</h2><p>Spotify is connected. "
-                                                         "Play something and it shows up on the display.</p>");
+                                                         "Play something and it shows up on the display.</p>"
+                                                         "<p><a href='/' style='color:#1DB954'>Back to settings</a></p>");
     }
   });
   server.onNotFound([]() {
@@ -412,18 +789,23 @@ void setupWebServer() {
   MDNS.begin("deskplayer");
   MDNS.addService("http", "tcp", 80);
   server.begin();
-  Serial.printf("Spotify page: http://%s or http://deskplayer.local\n", WiFi.localIP().toString().c_str());
+  Serial.printf("Settings page: http://%s or http://deskplayer.local\n", WiFi.localIP().toString().c_str());
 }
 
 // Runs on spotifyTask
 void handleSignIn() {
   if (signIn != SIGNIN_PENDING) return;
   if (page == PAGE_ACCOUNT) showLoading("Signing in to Spotify...", "");
-  String error = applySpotifyEntry(signInEntry);
+  Account a;
+  String error = applySpotifyEntry(signInEntry, a);
+  if (error.isEmpty() && !ensureToken(a)) error = "Spotify didn't accept that sign-in";
   if (error.isEmpty()) {
-    // New account: drop the old one's song so the screen redraws from scratch
-    bpmKey = "";
-    forceRedraw = true;
+    fetchProfile(a);
+    int i = addAccount(a);
+    if (i < 0) error = "This display already has 5 accounts. Remove one in Settings first";
+    else activateAccount(i);
+  }
+  if (error.isEmpty()) {
     signIn = SIGNIN_DONE;
     if (page == PAGE_ACCOUNT) switchPage();
   } else {
@@ -432,6 +814,48 @@ void handleSignIn() {
     xSemaphoreTake(tftLock, portMAX_DELAY);
     if (page == PAGE_ACCOUNT) drawAccountPage();  // the phone shows what went wrong
     xSemaphoreGive(tftLock);
+  }
+}
+
+// Switches and removals asked for on the settings page. Runs on spotifyTask.
+void handleAccountChanges() {
+  int use = pendingUse, remove = pendingRemove;
+  pendingUse = pendingRemove = -1;
+  if (remove >= 0) removeAccount(remove);
+  else if (use >= 0 && use != activeAccount) activateAccount(use);
+}
+
+// With auto-switch on and the shown account idle, look at one other account
+// per poll and switch to it if it's playing. Runs on spotifyTask.
+void checkOtherAccounts() {
+  static int next = 0;
+  static uint32_t lastCheck = 0;
+  if (!autoSwitch || accountCount < 2 || activePlaying) return;
+  if (lastCheck && millis() - lastCheck < 15000) return;  // keep the shown account's polls quick
+  lastCheck = millis();
+  int j = next++ % accountCount;
+  if (j == activeAccount) j = next++ % accountCount;
+  Account& a = accounts[j];
+  if (!ensureToken(a)) return;
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.begin(client, "https://api.spotify.com/v1/me/player/currently-playing");
+  http.addHeader("Authorization", "Bearer " + a.access);
+  int code = http.GET();
+  bool playing = false;
+  if (code == 200) {
+    JsonDocument filter;
+    filter["is_playing"] = true;
+    JsonDocument doc;
+    playing = !deserializeJson(doc, http.getString(), DeserializationOption::Filter(filter)) && (doc["is_playing"] | false);
+  } else if (code == 401) {
+    a.access = "";
+  }
+  http.end();
+  if (playing) {
+    Serial.printf("%s is playing; switching to them\n", a.name.c_str());
+    activateAccount(j);
   }
 }
 
@@ -455,7 +879,7 @@ void drawQr(esp_qrcode_handle_t qr) {
 void drawAccountPage() {
   stopLoading();
   marquee.on = false;
-  bool hasAccount = refreshToken.length();
+  bool signedIn = hasAccount();
   String ip = WiFi.localIP().toString();
   tft.fillScreen(TFT_BLACK);
   tft.setTextDatum(TC_DATUM);
@@ -463,7 +887,7 @@ void drawAccountPage() {
   cfg.display_func = drawQr;
   cfg.qrcode_ecc_level = ESP_QRCODE_ECC_MED;
   String url = "http://" + ip + "/";
-  const char* heading = hasAccount ? "Switch Spotify account" : "Sign in to Spotify";
+  const char* heading = signedIn ? "Settings" : "Sign in to Spotify";
   String lines[3];
   if (landscape) {
   // QR on the left, words in a column on the right
@@ -492,9 +916,9 @@ void drawAccountPage() {
   tft.drawString("deskplayer.local", cx, y + 52);
   tft.setTextColor(TFT_DARKGREY);
   n = wrapText("Phone must be on the same Wi-Fi", colW, 2, lines);
-  y = SCREEN_H - 20 - (n + hasAccount) * tft.fontHeight();
+  y = SCREEN_H - 20 - (n + signedIn) * tft.fontHeight();
   for (int i = 0; i < n; i++, y += tft.fontHeight()) tft.drawString(lines[i], cx, y);
-  if (hasAccount) tft.drawString("Press BOOT to go back", cx, y);
+  if (signedIn) tft.drawString("Press BOOT to go back", cx, y);
   } else {
   // Heading, QR, then the address underneath
   tft.setFreeFont(&FreeSansBold12pt7b);
@@ -517,7 +941,7 @@ void drawAccountPage() {
   tft.drawString("deskplayer.local", SCREEN_W / 2, y + 52);
   tft.setTextColor(TFT_DARKGREY);
   tft.drawString("Your phone must be on the same Wi-Fi", SCREEN_W / 2, SCREEN_H - 46);
-  if (hasAccount) tft.drawString("Press BOOT to go back", SCREEN_W / 2, SCREEN_H - 24);
+  if (signedIn) tft.drawString("Press BOOT to go back", SCREEN_W / 2, SCREEN_H - 24);
   }
   tft.setTextDatum(TL_DATUM);
 }
@@ -605,14 +1029,14 @@ bool buttonHeldAtBoot() {
   return false;
 }
 
-bool refreshAccessToken() {
+bool refreshFor(Account& a) {
   WiFiClientSecure client;
   client.setInsecure();  // starter only: skips TLS certificate checks
   HTTPClient http;
   http.begin(client, "https://accounts.spotify.com/api/token");
   http.setAuthorization(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET);
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-  int code = http.POST("grant_type=refresh_token&refresh_token=" + refreshToken);
+  int code = http.POST("grant_type=refresh_token&refresh_token=" + a.refresh);
   String body = http.getString();
   http.end();
   if (code != 200) {
@@ -621,15 +1045,22 @@ bool refreshAccessToken() {
   }
   JsonDocument doc;
   if (deserializeJson(doc, body)) return false;
-  accessToken = doc["access_token"].as<String>();
-  tokenTtlMs = (doc["expires_in"] | 3600) * 1000UL - 60000;  // refresh a minute early
-  tokenFetchedAt = millis();
-  Serial.println("Got access token");
+  a.access = doc["access_token"].as<String>();
+  a.ttl = (doc["expires_in"] | 3600) * 1000UL - 60000;  // refresh a minute early
+  a.fetchedAt = millis();
   return true;
 }
 
-bool tokenValid() {
-  return accessToken.length() && millis() - tokenFetchedAt < tokenTtlMs;
+bool refreshAccessToken() {
+  return hasAccount() && refreshFor(active());
+}
+
+bool tokenValid(const Account& a) {
+  return a.access.length() && millis() - a.fetchedAt < a.ttl;
+}
+
+bool ensureToken(Account& a) {
+  return tokenValid(a) || refreshFor(a);
 }
 
 String urlEncode(const String& s) {
@@ -676,6 +1107,8 @@ int fetchBpmReccoBeats(const String& trackId) {
   client.setInsecure();
   HTTPClient http;
   http.begin(client, "https://api.reccobeats.com/v1/audio-features?ids=" + trackId);
+  http.setConnectTimeout(3000);
+  http.setTimeout(3000);
   int code = http.GET();
   String body = code == 200 ? http.getString() : String();
   http.end();
@@ -698,6 +1131,8 @@ int fetchBpmGetSongBpm(const String& title, const String& artist) {
   HTTPClient http;
   http.begin(client, String("https://api.getsong.co/search/?api_key=") + GETSONGBPM_API_KEY +
                          "&type=both&lookup=" + urlEncode("song:" + cleanTitle(title) + " artist:" + artist));
+  http.setConnectTimeout(3000);
+  http.setTimeout(3000);
   int code = http.GET();
   String body = code == 200 ? http.getString() : String();
   http.end();
@@ -771,6 +1206,12 @@ void drawTitle(const String& title, int x, int y, const GFXfont* font) {
   int w = tft.textWidth(title), h = tft.fontHeight();
   if (w <= TEXT_W) {
     tft.drawString(title, x, y);
+    return;
+  }
+  if (!scrollTitles) {
+    String line[1];
+    wrapText(title, TEXT_W, 1, line);
+    tft.drawString(line[0], x, y);
     return;
   }
   if (titleSprite.created() && (titleSprite.height() != h || titleSprite.width() != TEXT_W)) titleSprite.deleteSprite();
@@ -891,7 +1332,7 @@ String formatTime(uint32_t ms) {
 // playing. Only the parts that changed are redrawn. Caller holds tftLock.
 void drawProgress() {
   uint32_t dur = durationMs;
-  if (!landscape || !dur) return;
+  if (!landscape || !showProgress || !dur) return;
   uint32_t pos = progressMs + (isPlaying ? millis() - progressAt : 0);
   if (pos > dur) pos = dur;
   int px = (uint64_t)TEXT_W * pos / dur;
@@ -957,10 +1398,87 @@ void drawInfoPortrait(const String& title, const String& artist) {
   drawWave();
 }
 
+// ---- Idle screen ----
+// When nothing has played for a while: a clock, or "Nothing playing" until the
+// time is known. nothingShown stays set until a song is drawn again.
+const uint32_t IDLE_AFTER_MS = 5 * 60 * 1000UL;  // paused this long counts as idle
+
+bool clockReady() {
+  return time(nullptr) > 1700000000;  // set from the internet after Wi-Fi connects
+}
+
+// Time and date; only redrawn when the minute changes. Caller holds tftLock.
+void drawClockTime() {
+  time_t now = time(nullptr);
+  struct tm t;
+  localtime_r(&now, &t);
+  if (t.tm_min == clockMinute) return;
+  clockMinute = t.tm_min;
+  int hour = use24h ? t.tm_hour : (t.tm_hour % 12 ? t.tm_hour % 12 : 12);
+  char hm[8], date[40];
+  snprintf(hm, sizeof(hm), use24h ? "%02d:%02d" : "%d:%02d", hour, t.tm_min);
+  strftime(date, sizeof(date), "%A, %B ", &t);
+  String dateLine = String(date) + t.tm_mday;
+  int cy = SCREEN_H / 2 - 30;
+
+  tft.fillRect(0, cy - 50, SCREEN_W, 140, TFT_BLACK);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+#ifdef LOAD_FONT8
+  tft.setTextFont(8);  // 75 px digits
+#else
+  tft.setFreeFont(&FreeSansBold24pt7b);
+#endif
+  int tw = tft.textWidth(hm);
+  int x = SCREEN_W / 2 - (use24h ? 0 : 22);  // leave room for AM/PM
+  tft.drawString(hm, x, cy);
+  if (!use24h) {
+    tft.setTextDatum(ML_DATUM);
+    tft.setTextFont(4);
+    tft.setTextColor(SPOTIFY_GREEN, TFT_BLACK);
+    tft.drawString(t.tm_hour < 12 ? "AM" : "PM", x + tw / 2 + 8, cy + 20);
+  }
+  tft.setTextDatum(TC_DATUM);
+  tft.setFreeFont(&FreeSans12pt7b);
+  tft.setTextColor(SPOTIFY_GREY);
+  tft.drawString(dateLine, SCREEN_W / 2, cy + 52);
+  tft.setTextDatum(TL_DATUM);
+}
+
+// Caller holds tftLock
+void drawClockScreen() {
+  stopLoading();
+  marquee.on = false;
+  tft.fillScreen(TFT_BLACK);
+  clockMinute = -1;
+  drawClockTime();
+  tft.setTextDatum(BC_DATUM);
+  tft.setFreeFont(&FreeSans9pt7b);
+  tft.setTextColor(TFT_DARKGREY);
+  String who = hasAccount() && active().name.length() ? " on " + active().name + "'s Spotify" : String();
+  tft.drawString("Nothing playing" + who, SCREEN_W / 2, SCREEN_H - 16);
+  tft.setTextDatum(TL_DATUM);
+  clockShown = true;
+}
+
+// Runs on spotifyTask
+void showIdleScreen() {
+  if (nothingShown || page != PAGE_NOW_PLAYING) return;
+  xSemaphoreTake(tftLock, portMAX_DELAY);
+  clockShown = false;
+  if (idleClock && clockReady()) drawClockScreen();
+  else drawStatus("Nothing playing", "", "Play something on Spotify and it shows up here");
+  nothingShown = true;
+  xSemaphoreGive(tftLock);
+  currentArtUrl = "";  // so the next song redraws over this whole screen
+  lastInfo = "";
+}
+
 // Decorative wave under the artists. Spotify doesn't expose live audio levels,
 // so the bars are generated: moving while a track plays, flat when paused.
 // Only the pixels that changed since the last frame are drawn.
 void drawWave() {
+  if (!showWaveBars) return;
   int x0 = TEXT_X + (TEXT_W - (BAR_COUNT * (BAR_W + BAR_GAP) - BAR_GAP)) / 2;
   int mid = WAVE_Y + WAVE_H / 2;
   float t = millis() / 1000.0f;
@@ -1032,9 +1550,11 @@ bool drawArt(String url) {
       tft.fillRect(ART_X, ART_Y, ART_SIZE, ART_SIZE, TFT_BLACK);
       sumR = sumG = sumB = sumN = 0;
       TJpgDec.drawJpg(ART_X, ART_Y, buf, len);
-      if (sumN) {  // darken the average to ~40% so white text stays readable
+      if (sumN && tintBackground) {  // darken the average to ~40% so white text stays readable
         uint16_t r = sumR / sumN * 2 / 5, g = sumG / sumN * 2 / 5, b = sumB / sumN * 2 / 5;
         panelBg = (r << 11) | (g << 5) | b;
+      } else {
+        panelBg = TFT_BLACK;
       }
     }
     xSemaphoreGive(tftLock);
@@ -1046,29 +1566,39 @@ bool drawArt(String url) {
   return ok;
 }
 
+// What's drawn in the info panel; a change means it needs redrawing
+String songKey(const String& title, const String& artist) {
+  return title + "|" + artist + "|" + isPlaying;
+}
+
 void fetchNowPlaying() {
   if (forceRedraw) {
     forceRedraw = false;
+    nothingShown = false;
     currentArtUrl = "";
     lastInfo = "";
   }
-  if (refreshToken.isEmpty()) return;  // waiting for the Spotify page
-  if (!tokenValid() && !refreshAccessToken()) return;
+  activePlaying = false;
+  if (!hasAccount()) return;  // waiting for someone to sign in
+  if (!ensureToken(active())) return;
 
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
   http.begin(client, "https://api.spotify.com/v1/me/player/currently-playing");
-  http.addHeader("Authorization", "Bearer " + accessToken);
+  http.addHeader("Authorization", "Bearer " + active().access);
   int code = http.GET();
 
   if (code == 204) {  // nothing playing
     http.end();
     Serial.println("Nothing playing");
+    // With the clock on, show it; otherwise keep the last song up, but don't
+    // leave a blank screen after a redraw
+    if (idleClock || lastInfo.isEmpty()) showIdleScreen();
     return;
   }
   if (code == 401) {  // token rejected; get a fresh one next poll
-    accessToken = "";
+    active().access = "";
     http.end();
     return;
   }
@@ -1104,6 +1634,13 @@ void fetchNowPlaying() {
   }
 
   isPlaying = doc["is_playing"] | false;
+  activePlaying = isPlaying;
+  if (isPlaying) pausedSince = 0;
+  else if (!pausedSince) pausedSince = millis();
+  if (!isPlaying && idleClock && millis() - pausedSince > IDLE_AFTER_MS) {
+    showIdleScreen();
+    return;
+  }
   progressMs = doc["progress_ms"] | 0;
   durationMs = doc["item"]["duration_ms"] | 0;
   progressAt = millis();
@@ -1116,14 +1653,15 @@ void fetchNowPlaying() {
     artist += a["name"] | "";
   }
 
-  // New song: look up its tempo for the GIF page
+  // New song: the GIF page shows its name now and its tempo once it's found,
+  // after the now-playing page is drawn (the lookups can take a few seconds)
   String trackId = doc["item"]["id"] | "";
   String key = trackId + "|" + title + "|" + firstArtist;
-  if (key != bpmKey) {
-    int newBpm = fetchBpm(trackId, title, firstArtist);
+  bool newSong = key != bpmKey;
+  if (newSong) {
     xSemaphoreTake(tftLock, portMAX_DELAY);
     bpmKey = key;
-    bpm = newBpm;
+    bpmPending = true;
     curTitle = title;
     curArtist = artist;
     gifPageDirty = true;
@@ -1143,10 +1681,11 @@ void fetchNowPlaying() {
 
   // Art first: it sets the background colour the text panel is drawn on.
   // Skipped on the GIF page; switching back forces a full redraw.
+  if (page == PAGE_NOW_PLAYING && (artUrl != currentArtUrl || songKey(title, artist) != lastInfo)) nothingShown = false;
   bool newArt = page == PAGE_NOW_PLAYING && artUrl.length() && artUrl != currentArtUrl && drawArt(artUrl);
   if (newArt) currentArtUrl = artUrl;
 
-  String info = title + "|" + artist + "|" + isPlaying;
+  String info = songKey(title, artist);
   if (newArt || info != lastInfo) {
     xSemaphoreTake(tftLock, portMAX_DELAY);
     if (page == PAGE_NOW_PLAYING) {
@@ -1156,6 +1695,17 @@ void fetchNowPlaying() {
     xSemaphoreGive(tftLock);
     lastInfo = info;
     Serial.printf("%s - %s (%s)\n", title.c_str(), artist.c_str(), isPlaying ? "playing" : "paused");
+  }
+
+  if (newSong) {
+    int newBpm = fetchBpm(trackId, title, firstArtist);
+    xSemaphoreTake(tftLock, portMAX_DELAY);
+    if (bpmKey == key) {  // still the same song
+      bpm = newBpm;
+      bpmPending = false;
+      gifPageDirty = true;
+    }
+    xSemaphoreGive(tftLock);
   }
 }
 
@@ -1293,7 +1843,7 @@ void drawGifPage() {
     tft.setTextDatum(MC_DATUM);
     tft.setFreeFont(&FreeSans9pt7b);
     tft.setTextColor(GP_MUTED);
-    tft.drawString("Tempo unknown", INFO_CX, BPM_Y);
+    tft.drawString(bpmPending ? "Finding tempo..." : "Tempo unknown", INFO_CX, BPM_Y);
   }
   tft.setTextDatum(TL_DATUM);
   gifLoopStart = millis();
@@ -1304,7 +1854,7 @@ void drawGifPage() {
 // Four dots under the pill that light up in turn, one per beat, in step with
 // the GIF (each loop of it lasts GIF_BEATS_PER_LOOP beats). Caller holds tftLock.
 void drawBeatDots() {
-  if (!bpm) return;
+  if (!bpm || bpmPending || !syncGifToBpm) return;
   int beat = (uint64_t)(millis() - gifLoopStart) * bpm / 60000 % BEAT_DOTS;
   if (beat == shownBeat) return;
   int y = BPM_Y + 27 + 18, gap = 20, x0 = INFO_CX - gap * (BEAT_DOTS - 1) / 2;
@@ -1338,7 +1888,7 @@ void playGifFrame() {
 
   // Stretch or squeeze every frame so one loop lasts GIF_BEATS_PER_LOOP beats
   uint32_t wait = frameDelay(ms);
-  if (bpm > 0 && gifLoopMs) wait = wait * (GIF_BEATS_PER_LOOP * 60000UL / bpm) / gifLoopMs;
+  if (syncGifToBpm && !bpmPending && bpm > 0 && gifLoopMs) wait = wait * (GIF_BEATS_PER_LOOP * 60000UL / bpm) / gifLoopMs;
   nextFrameAt += max(wait, (uint32_t)10);
   if ((int32_t)(millis() - nextFrameAt) > 250) nextFrameAt = millis();  // fell behind; don't race to catch up
 }
@@ -1349,7 +1899,7 @@ void switchPage() {
   xSemaphoreTake(tftLock, portMAX_DELAY);
   stopLoading();
   marquee.on = false;
-  if (page == PAGE_ACCOUNT && refreshToken.isEmpty()) {
+  if (page == PAGE_ACCOUNT && !hasAccount()) {
     xSemaphoreGive(tftLock);  // nothing to go back to yet
     return;
   }
@@ -1363,7 +1913,7 @@ void switchPage() {
       Serial.println("Not enough memory to open the GIF");
     }
   } else {
-    if (page == PAGE_GIF) {  // done with this orientation: flip to the other one
+    if (page == PAGE_GIF && cycleOrientation) {  // done with this orientation: flip to the other one
       landscape = !landscape;
       applyLayout();
       prefs.putBool("landscape", landscape);
@@ -1431,14 +1981,30 @@ void setupTouch() {
 void spotifyTask(void*) {
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) waitForWiFi();
+    handleAccountChanges();
     handleSignIn();
     fetchNowPlaying();
-    if (loadingActive && page == PAGE_NOW_PLAYING) {  // first poll had nothing to draw
-      showStatus("Nothing playing", "", "Play something on Spotify and it shows up here");
-      currentArtUrl = "";  // so the next song redraws over this whole screen
-      lastInfo = "";
+    if (loadingActive && page == PAGE_NOW_PLAYING) showIdleScreen();  // first poll had nothing to draw
+    static bool started = false;
+    if (!started && hasAccount()) {
+      started = true;
+      if (startOnGif && page == PAGE_NOW_PLAYING) switchPage();
     }
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(POLL_MS));  // wakes early after a page switch
+    checkOtherAccounts();
+    for (int i = 0; i < accountCount; i++)  // names for accounts saved by older firmware
+      if (accounts[i].id.isEmpty() && !accounts[i].profileTried) {
+        fetchProfile(accounts[i]);
+        saveAccounts();
+        break;
+      }
+    // Next poll: the usual interval, or just after the song should end so the
+    // next one shows up straight away. A page switch or sign-in wakes it early.
+    uint32_t wait = POLL_MS;
+    if (activePlaying && durationMs) {
+      uint32_t pos = progressMs + (millis() - progressAt);
+      if (pos < durationMs) wait = constrain(durationMs - pos + 400, 500UL, (unsigned long)POLL_MS);
+    }
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait));
   }
 }
 
@@ -1447,6 +2013,17 @@ void setup() {
   Serial.printf("\nSpotifyDesk, PSRAM: %u bytes\n", ESP.getPsramSize());
   prefs.begin("deskplayer");
   landscape = prefs.getBool("landscape", true);
+  startOnGif = prefs.getBool("startGif", false);
+  cycleOrientation = prefs.getBool("cycle", true);
+  scrollTitles = prefs.getBool("scroll", true);
+  showProgress = prefs.getBool("progress", true);
+  syncGifToBpm = prefs.getBool("sync", true);
+  autoSwitch = prefs.getBool("auto", false);
+  tintBackground = prefs.getBool("tint", true);
+  showWaveBars = prefs.getBool("wave", true);
+  idleClock = prefs.getBool("clock", true);
+  use24h = prefs.getBool("h24", false);
+  tzIndex = min((int)prefs.getUChar("tz", 4), TIME_ZONE_COUNT - 1);
   tft.init();
   applyLayout();
   tft.fillScreen(TFT_BLACK);
@@ -1459,18 +2036,11 @@ void setup() {
   setupTouch();
   gifLoopMs = measureGifLoop();
   Serial.printf("GIF loop: %u ms, %d beat(s)\n", gifLoopMs, GIF_BEATS_PER_LOOP);
-  refreshToken = prefs.getString("refresh", "");
-#ifdef SPOTIFY_REFRESH_TOKEN  // one-time seed: flash once with it in secrets.h, then remove it
-  if (refreshToken.isEmpty()) {
-    refreshToken = SPOTIFY_REFRESH_TOKEN;
-    prefs.putString("refresh", refreshToken);
-    Serial.println("Copied the refresh token from secrets.h to flash");
-  }
-#endif
-  Serial.printf("Spotify refresh token: %s\n", refreshToken.length() ? "loaded from flash" : "not set");
+  loadAccounts();
   loadNetworks();
   setupWiFi(addNetwork);
-  if (refreshToken.length()) {
+  configTzTime(TIME_ZONES[tzIndex].posix, "pool.ntp.org", "time.google.com");
+  if (hasAccount()) {
     showLoading("Loading Spotify...", "");
     refreshAccessToken();
   } else {
@@ -1483,16 +2053,27 @@ void setup() {
 // loop() handles touch and animation; all network work happens in spotifyTask
 void loop() {
   server.handleClient();
+  if (restartAt && (int32_t)(millis() - restartAt) >= 0) ESP.restart();
   checkButton();
   checkTouch();
   if (page == PAGE_GIF) {
     playGifFrame();
-  } else if (page == PAGE_NOW_PLAYING && showWave && millis() - lastFrame >= WAVE_FRAME_MS) {
+  } else if (page == PAGE_NOW_PLAYING && showWave && !nothingShown && millis() - lastFrame >= WAVE_FRAME_MS) {
     lastFrame = millis();
     xSemaphoreTake(tftLock, portMAX_DELAY);
-    if (page == PAGE_NOW_PLAYING) {
+    if (page == PAGE_NOW_PLAYING && !nothingShown) {
       if (isPlaying) drawWave();
       drawProgress();  // also while paused, in case the song was skipped through
+    }
+    xSemaphoreGive(tftLock);
+  }
+  static uint32_t clockCheck = 0;
+  if (page == PAGE_NOW_PLAYING && nothingShown && idleClock && millis() - clockCheck >= 1000) {
+    clockCheck = millis();
+    xSemaphoreTake(tftLock, portMAX_DELAY);
+    if (page == PAGE_NOW_PLAYING && nothingShown && clockReady()) {
+      if (clockShown) drawClockTime();
+      else drawClockScreen();  // the time just arrived; swap "Nothing playing" for the clock
     }
     xSemaphoreGive(tftLock);
   }
