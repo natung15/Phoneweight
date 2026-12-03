@@ -37,14 +37,15 @@ uint32_t pausedSince = 0;  // idle screen
 bool clockShown = false;
 int clockMinute = -1;
 
-// Two layouts, switched at runtime: a short press cycles now playing, then the
+// Two layouts, switched at runtime: a tap cycles now playing, then the
 // GIF page, then both again in the other orientation. applyLayout() sets these.
 // Landscape, 480x320: art on the left, text on the right.
 // Portrait, 320x480: text on top, art along the bottom.
 bool landscape = true;
 // Set from the settings page (http://deskplayer.local) and kept in flash
 bool startOnGif = false;       // show the GIF page after starting up
-bool cycleOrientation = true;  // the button also flips orientation after the GIF page
+bool cycleOrientation = true;  // a tap also flips orientation after the GIF page
+bool flipped = false;          // turned 180°, for standing the display the other way up
 bool scrollTitles = true;      // long titles scroll; otherwise they're cut off with "..."
 bool showProgress = true;      // progress bar on the landscape now-playing page
 bool syncGifToBpm = true;      // GIF dances at the song's tempo, with beat dots
@@ -77,42 +78,47 @@ const TimeZone TIME_ZONES[] = {
 const int TIME_ZONE_COUNT = sizeof(TIME_ZONES) / sizeof(TIME_ZONES[0]);
 const int LANDSCAPE_ROTATION = 1;  // use 3 if landscape is upside down
 const int PORTRAIT_ROTATION = 2;   // use 0 if portrait is upside down
-const int ART_SIZE = 300, WAVE_H = 18, BAR_W = 6, BAR_GAP = 4, MAX_BARS = 32;
+const int EDGE_GAP = 28;  // 4.32 mm at 0.153 mm/px: the case hides this much of one short edge (left in landscape, top in portrait)
+int ART_SIZE;             // 286 in landscape so the text keeps some room, 300 in portrait
+const int WAVE_H = 18, BAR_W = 6, BAR_GAP = 4, MAX_BARS = 32;
 int SCREEN_W, SCREEN_H, ART_X, ART_Y, TEXT_X, TEXT_Y, TEXT_W, WAVE_Y, BAR_COUNT;
 int GIF_CX, GIF_CY, INFO_X, INFO_W, INFO_CX, INFO_Y, BPM_Y;  // GIF page; BPM_Y is the pill's centre
 int SPIN_Y, LOGO_Y, STATUS_Y, FULL_W;                        // loading and status screens
 
 void applyLayout() {
   if (landscape) {
-    SCREEN_W = 480, SCREEN_H = 320;
-    ART_X = 10, ART_Y = 10;
-    TEXT_X = ART_X + ART_SIZE + 12, TEXT_Y = 10, TEXT_W = SCREEN_W - TEXT_X - 10;
+    SCREEN_W = 480 - EDGE_GAP, SCREEN_H = 320;  // gap only on the hidden edge
+    ART_SIZE = 286, ART_X = 10, ART_Y = (SCREEN_H - ART_SIZE) / 2;
+    TEXT_X = ART_X + ART_SIZE + 12, TEXT_Y = 10, TEXT_W = SCREEN_W - TEXT_X;  // runs right up to the gap
     WAVE_Y = ART_Y + ART_SIZE - WAVE_H;
     GIF_CX = 135, GIF_CY = SCREEN_H / 2;  // GIF on the left, song and BPM on the right
-    INFO_X = 270, INFO_W = SCREEN_W - INFO_X - 10, INFO_Y = 36, BPM_Y = 228;
+    INFO_X = 270, INFO_W = SCREEN_W - INFO_X, INFO_Y = 36, BPM_Y = 228;
     SPIN_Y = 170, LOGO_Y = 80, STATUS_Y = 70;
   } else {
-    SCREEN_W = 320, SCREEN_H = 480;
-    ART_X = (SCREEN_W - ART_SIZE) / 2, ART_Y = SCREEN_H - ART_SIZE - 10;
-    TEXT_X = 10, TEXT_Y = 8, TEXT_W = SCREEN_W - 2 * TEXT_X;
+    SCREEN_W = 320, SCREEN_H = 480 - EDGE_GAP;
+    ART_SIZE = 300;
+    ART_X = (SCREEN_W - ART_SIZE) / 2, ART_Y = SCREEN_H - ART_SIZE;  // sits on the bottom gap
+    TEXT_X = 10, TEXT_Y = 0, TEXT_W = SCREEN_W - 2 * TEXT_X;
     WAVE_Y = ART_Y - 6 - WAVE_H;
-    GIF_CX = SCREEN_W / 2, GIF_CY = 255;  // song on top, GIF in the middle, BPM at the bottom
+    GIF_CX = SCREEN_W / 2, GIF_CY = 227;  // song on top, GIF in the middle, BPM at the bottom
     INFO_X = TEXT_X, INFO_W = TEXT_W, INFO_Y = 14, BPM_Y = SCREEN_H - 78;
-    SPIN_Y = 250, LOGO_Y = 140, STATUS_Y = 150;
+    SPIN_Y = 222, LOGO_Y = 112, STATUS_Y = 122;
   }
   INFO_CX = INFO_X + INFO_W / 2;
   FULL_W = SCREEN_W - 20;  // text width on full-screen messages
   BAR_COUNT = min(MAX_BARS, (TEXT_W + BAR_GAP) / (BAR_W + BAR_GAP));
-  tft.setRotation(landscape ? LANDSCAPE_ROTATION : PORTRAIT_ROTATION);
+  tft.setRotation(((landscape ? LANDSCAPE_ROTATION : PORTRAIT_ROTATION) + (flipped ? 2 : 0)) % 4);
+  // Black margin on the hidden edge (both short edges in portrait); everything draws past it.
+  // Landscape keeps its gap on the left (right when flipped)
+  tft.resetViewport();
+  tft.fillScreen(TFT_BLACK);
+  if (landscape) tft.setViewport(flipped ? 0 : EDGE_GAP, 0, SCREEN_W, SCREEN_H);
+  else tft.setViewport(0, flipped ? EDGE_GAP : 0, SCREEN_W, SCREEN_H);
 }
 
 const uint32_t WAVE_FRAME_MS = 80;
 const uint32_t POLL_MS = 3000;  // also polls right after a song should end
 const uint16_t TOUCH_Z_MIN = 600;  // raw touch pressure that counts as a tap
-// The ESP32's BOOT button (GPIO 0) switches pages, for when touch isn't wired.
-// Held for 1.5 s it shows the Spotify account page; held during boot, it adds a
-// Wi-Fi network
-const int BOOT_BUTTON = 0;
 
 // Spotify polling runs as its own task on core 0 so the wave and GIF keep moving
 // during slow HTTPS requests; this lock keeps the two from drawing at once
@@ -120,6 +126,7 @@ SemaphoreHandle_t tftLock;
 TaskHandle_t spotifyTaskHandle;
 
 enum Page : uint8_t { PAGE_NOW_PLAYING, PAGE_GIF, PAGE_ACCOUNT };
+void showPage(Page target);  // declared by hand: Arduino's prototypes land above Page
 volatile Page page = PAGE_NOW_PLAYING;  // only loop() changes it, under tftLock
 volatile bool forceRedraw = false;      // back on the now-playing page; redraw everything
 volatile bool gifPageDirty = false;     // song or BPM changed while on the GIF page
@@ -181,6 +188,7 @@ uint16_t gifLine[480];  // one line of the widest layout
 const uint16_t SPOTIFY_GREEN = 0x1DCA;  // #1DB954
 uint16_t panelBg = TFT_BLACK;           // darkened average colour of the current art
 uint32_t sumR, sumG, sumB, sumN;
+int artSrc;  // decoded art size; tftOutput crops its edges to fit ART_SIZE when bigger
 
 // TJpg_Decoder hands over decoded blocks; push them straight to the screen
 bool tftOutput(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
@@ -193,7 +201,17 @@ bool tftOutput(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
     sumB += c & 0x1F;
     sumN++;
   }
-  tft.pushImage(x, y, w, h, bitmap);
+  if (artSrc <= ART_SIZE) {
+    tft.pushImage(x, y, w, h, bitmap);
+    return true;
+  }
+  // Trim the same amount off every edge so the middle fills ART_SIZE
+  int c = (artSrc - ART_SIZE) / 2;
+  for (int j = 0; j < h; j++) {
+    int ry = y - ART_Y + j - c, x0 = max(0, c - (x - ART_X)), x1 = min((int)w, ART_SIZE + c - (x - ART_X));
+    if (ry < 0 || ry >= ART_SIZE || x1 <= x0) continue;
+    tft.pushImage(x - c + x0, ART_Y + ry, x1 - x0, 1, bitmap + j * w + x0);
+  }
   return true;
 }
 
@@ -570,7 +588,8 @@ String settingsPage(const String& notice) {
       "input:checked+i{background:#1DB954}input:checked+i:after{left:21px}"
       ".seg{display:flex;background:#2a2a2a;border-radius:10px;padding:3px}.seg input{display:none}"
       ".seg b{display:block;padding:7px 12px;border-radius:8px;font-weight:600;font-size:14px;color:#aaa}"
-      ".seg input:checked+b{background:#1DB954;color:#000}"
+      ".seg input:checked+b,.seg .cur{background:#1DB954;color:#000}"
+      ".seg button{background:none;border:0;padding:7px 12px;border-radius:8px;font-weight:600;font-size:14px;color:#aaa}"
       ".btn{display:block;text-align:center;padding:13px;border-radius:24px;font-weight:700;text-decoration:none;"
       "background:#1DB954;color:#000;border:0;font-size:16px;width:100%}"
       ".ghost{background:#2a2a2a;color:#eee}.small{width:auto;padding:7px 14px;font-size:14px}"
@@ -602,13 +621,26 @@ String settingsPage(const String& notice) {
             "+ Add account</a></div>";
   page += "</div>";
 
+  // What's on screen right now
+  if (hasAccount()) {
+    page += "<h3>On screen</h3><div class='card'><form method='post' action='/show' class='row'><span>Show</span>"
+            "<div class='seg'>";
+    const char* names[] = {"playing", "gif", "qr"};
+    const char* labels[] = {"Now playing", "GIF", "QR code"};
+    for (int i = 0; i < 3; i++)
+      page += String("<button name='page' value='") + names[i] + "'" + (::page == i ? " class='cur'" : "") + ">" +
+              labels[i] + "</button>";
+    page += "</div></form></div>";
+  }
+
   // Everything else: one form, saved as soon as anything changes
   page += "<form id='s' method='post' action='/settings'><div class='card' style='margin-top:10px'>";
   page += toggleRow("auto", "Auto-switch accounts", "Show whoever is playing right now", autoSwitch);
   page += "</div><h3>Display</h3><div class='card'>";
   page += choiceRow("orientation", "Orientation", "landscape", "Landscape", "portrait", "Portrait", landscape);
+  page += toggleRow("flip", "Flip 180&deg;", "For standing the display the other way up", flipped);
   page += choiceRow("start", "Start on", "playing", "Now playing", "gif", "Dancing GIF", !startOnGif);
-  page += toggleRow("cycle", "Button flips orientation", "Short press goes through both layouts", cycleOrientation);
+  page += toggleRow("cycle", "Tapping flips orientation", "Taps go through both layouts", cycleOrientation);
   page += "</div><h3>Now playing</h3><div class='card'>";
   page += toggleRow("scroll", "Scroll long titles", "Otherwise they're cut off", scrollTitles);
   page += toggleRow("progress", "Progress bar", "Landscape only", showProgress);
@@ -634,8 +666,9 @@ String settingsPage(const String& notice) {
             (current ? "<small>Connected</small>" : "") + "</span><input type='hidden' name='i' value='" + String(i) +
             "'><button class='btn ghost small'>Forget</button></form>";
   }
-  page += "<div class='row muted'><small>To add a network, restart the display and hold BOOT while it says "
-          "\"Hold BOOT now\".</small></div></div>";
+  page += "<form method='post' action='/addwifi' class='row' onsubmit=\"return confirm('Restart into Wi-Fi setup?')\">"
+          "<span>Add a network<small>Restarts and opens the DeskPlayer-Setup hotspot</small></span>"
+          "<button class='btn ghost small'>Add</button></form></div>";
 
   // Device
   page += "<h3>Device</h3><div class='card'><div class='row'><span>Address<small>" + WiFi.localIP().toString() +
@@ -671,6 +704,7 @@ void redrawPage() {
 
 void applySettingsForm() {
   bool newLandscape = server.arg("orientation") != "portrait";
+  bool newFlipped = server.hasArg("flip");
   startOnGif = server.arg("start") == "gif";
   cycleOrientation = server.hasArg("cycle");
   scrollTitles = server.hasArg("scroll");
@@ -695,6 +729,7 @@ void applySettingsForm() {
   prefs.putUChar("tz", tzIndex);
   clockMinute = -1;  // redraw the clock in the new format
   prefs.putBool("landscape", newLandscape);
+  prefs.putBool("flip", newFlipped);
   prefs.putBool("startGif", startOnGif);
   prefs.putBool("cycle", cycleOrientation);
   prefs.putBool("scroll", scrollTitles);
@@ -702,8 +737,9 @@ void applySettingsForm() {
   prefs.putBool("sync", syncGifToBpm);
 
   xSemaphoreTake(tftLock, portMAX_DELAY);
-  if (newLandscape != landscape) {
+  if (newLandscape != landscape || newFlipped != flipped) {
     landscape = newLandscape;
+    flipped = newFlipped;
     applyLayout();
     redrawPage();
   } else if (page == PAGE_NOW_PLAYING) {
@@ -734,6 +770,20 @@ void setupWebServer() {
     forgetNetwork(server.arg("i").toInt());
     server.sendHeader("Location", "/?forgot=1");
     server.send(303);
+  });
+  server.on("/show", HTTP_POST, []() {
+    String p = server.arg("page");
+    showPage(p == "gif" ? PAGE_GIF : p == "qr" ? PAGE_ACCOUNT : PAGE_NOW_PLAYING);
+    server.sendHeader("Location", "/");
+    server.send(303);
+  });
+  server.on("/addwifi", HTTP_POST, []() {
+    prefs.putBool("addNet", true);  // setup() opens the portal once, then clears it
+    server.send(200, "text/html", String(PAGE_STYLE) + "<h2>Restarting into Wi-Fi setup...</h2><p>On your phone, join "
+                                                       "the <b>" + SETUP_AP + "</b> Wi-Fi network, tap <b>Configure "
+                                                       "WiFi</b> and pick the network to add. It closes after 3 "
+                                                       "minutes.</p>");
+    restartAt = millis() + 500;
   });
   server.on("/restart", HTTP_POST, []() {
     server.send(200, "text/html", String(PAGE_STYLE) + "<h2>Restarting...</h2><p>Give it about 20 seconds, then "
@@ -892,10 +942,10 @@ void drawAccountPage() {
   if (landscape) {
   // QR on the left, words in a column on the right
   qrAreaX = 0;
-  qrAreaW = 300;
+  qrAreaW = 250;
   qrTop = 20;
   esp_qrcode_generate(&cfg, url.c_str());
-  const int cx = 385, colW = SCREEN_W - 300 - 10;
+  const int cx = (qrAreaW + SCREEN_W) / 2, colW = SCREEN_W - qrAreaW - 10;
   int y = 24;
   tft.setFreeFont(&FreeSansBold12pt7b);
   tft.setTextColor(TFT_WHITE);
@@ -916,9 +966,9 @@ void drawAccountPage() {
   tft.drawString("deskplayer.local", cx, y + 52);
   tft.setTextColor(TFT_DARKGREY);
   n = wrapText("Phone must be on the same Wi-Fi", colW, 2, lines);
-  y = SCREEN_H - 20 - (n + signedIn) * tft.fontHeight();
+  y = SCREEN_H - 20 - (n + (signedIn && touchOk)) * tft.fontHeight();
   for (int i = 0; i < n; i++, y += tft.fontHeight()) tft.drawString(lines[i], cx, y);
-  if (signedIn) tft.drawString("Press BOOT to go back", cx, y);
+  if (signedIn && touchOk) tft.drawString("Tap to go back", cx, y);
   } else {
   // Heading, QR, then the address underneath
   tft.setFreeFont(&FreeSansBold12pt7b);
@@ -941,7 +991,7 @@ void drawAccountPage() {
   tft.drawString("deskplayer.local", SCREEN_W / 2, y + 52);
   tft.setTextColor(TFT_DARKGREY);
   tft.drawString("Your phone must be on the same Wi-Fi", SCREEN_W / 2, SCREEN_H - 46);
-  if (signedIn) tft.drawString("Press BOOT to go back", SCREEN_W / 2, SCREEN_H - 24);
+  if (signedIn && touchOk) tft.drawString("Tap the screen to go back", SCREEN_W / 2, SCREEN_H - 24);
   }
   tft.setTextDatum(TL_DATUM);
 }
@@ -957,8 +1007,7 @@ void showAccountPage() {
 // Joins whichever saved network is in range. If none is, or addNetwork is set,
 // opens the DeskPlayer-Setup hotspot with a captive portal for adding a network;
 // tapping Exit there keeps the saved ones. Restarts if nobody finishes within
-// PORTAL_TIMEOUT_S. Then asks for a Spotify sign-in if there's no account yet,
-// or offers to switch accounts when the button was held.
+// PORTAL_TIMEOUT_S.
 void setupWiFi(bool addNetwork) {
   WiFiManager wm;
   std::vector<const char*> menu = {"wifi", "exit"};
@@ -977,7 +1026,7 @@ void setupWiFi(bool addNetwork) {
   WiFi.setTxPower(WIFI_POWER_8_5dBm);  // full power browns out weak USB supplies
   bool ok = false;
   if (addNetwork) {
-    Serial.println("Button held at boot: opening the setup portal to add a network");
+    Serial.println("Asked to add a network: opening the setup portal");
     wm.resetSettings();  // only the network WiFiManager tries; the saved list stays
     ok = wm.startConfigPortal(SETUP_AP);
   } else {
@@ -1010,23 +1059,6 @@ void waitForWiFi() {
     delay(1000);
   }
   Serial.printf("\nReconnected, IP %s\n", WiFi.localIP().toString().c_str());
-}
-
-// The BOOT button adds a Wi-Fi network when held for a second just after power-up.
-// (Holding it *while* pressing EN or plugging in starts the flasher instead.)
-bool buttonHeldAtBoot() {
-  showLoading("Starting...", "Hold BOOT now to add a Wi-Fi network");
-  uint32_t start = millis(), heldSince = 0;
-  while (millis() - start < 2500) {
-    if (digitalRead(BOOT_BUTTON) == LOW) {
-      if (!heldSince) heldSince = millis();
-      if (millis() - heldSince >= 1000) return true;
-    } else {
-      heldSince = 0;
-    }
-    delay(10);
-  }
-  return false;
 }
 
 bool refreshFor(Account& a) {
@@ -1185,6 +1217,24 @@ void fillBackground() {
   tft.fillRect(artRight, ART_Y, tft.width() - artRight, ART_SIZE, panelBg);
 }
 
+// Label row: "NOW PLAYING" on the left, play state on the right. When the
+// column is too narrow for both words, the state shrinks to just its dot
+void drawLabelRow() {
+  tft.setTextFont(2);
+  tft.setTextColor(TFT_LIGHTGREY);  // one colour = transparent background
+  tft.drawString("NOW PLAYING", TEXT_X, TEXT_Y);
+  const char* state = isPlaying ? "Playing" : "Paused";
+  int right = TEXT_X + TEXT_W;
+  bool fits = tft.textWidth("NOW PLAYING") + 12 + 9 + tft.textWidth(state) <= TEXT_W;
+  int dotX = fits ? right - tft.textWidth(state) - 9 : right - 5;
+  tft.fillCircle(dotX, TEXT_Y + 8, 4, isPlaying ? SPOTIFY_GREEN : TFT_DARKGREY);
+  if (!fits) return;
+  tft.setTextColor(isPlaying ? TFT_WHITE : TFT_LIGHTGREY);
+  tft.setTextDatum(TR_DATUM);
+  tft.drawString(state, right, TEXT_Y);
+  tft.setTextDatum(TL_DATUM);
+}
+
 const uint16_t SPOTIFY_GREY = 0xB596;  // #B3B3B3, Spotify's secondary text
 
 void renderMarquee() {
@@ -1266,16 +1316,7 @@ void drawInfoLandscape(const String& title, const String& artist, const String& 
   fillBackground();
   tft.setTextDatum(TL_DATUM);
 
-  tft.setTextFont(2);
-  tft.setTextColor(TFT_LIGHTGREY);
-  tft.drawString("NOW PLAYING", TEXT_X, TEXT_Y);
-  const char* state = isPlaying ? "Playing" : "Paused";
-  int right = TEXT_X + TEXT_W;
-  tft.fillCircle(right - tft.textWidth(state) - 9, TEXT_Y + 8, 4, isPlaying ? SPOTIFY_GREEN : TFT_DARKGREY);
-  tft.setTextColor(isPlaying ? TFT_WHITE : TFT_LIGHTGREY);
-  tft.setTextDatum(TR_DATUM);
-  tft.drawString(state, right, TEXT_Y);
-  tft.setTextDatum(TL_DATUM);
+  drawLabelRow();
 
   // Title on one big line (it scrolls if it's too long), then artists and album
   String artistLines[6], albumLines[2];
@@ -1368,17 +1409,7 @@ void drawInfoPortrait(const String& title, const String& artist) {
   tft.setTextDatum(TL_DATUM);
   String lines[5];
 
-  // Label row: "NOW PLAYING" on the left, play state on the right
-  tft.setTextFont(2);
-  tft.setTextColor(TFT_LIGHTGREY);  // one colour = transparent background
-  tft.drawString("NOW PLAYING", TEXT_X, TEXT_Y);
-  const char* state = isPlaying ? "Playing" : "Paused";
-  int right = TEXT_X + TEXT_W;
-  tft.fillCircle(right - tft.textWidth(state) - 9, TEXT_Y + 8, 4, isPlaying ? SPOTIFY_GREEN : TFT_DARKGREY);
-  tft.setTextColor(isPlaying ? TFT_WHITE : TFT_LIGHTGREY);
-  tft.setTextDatum(TR_DATUM);
-  tft.drawString(state, right, TEXT_Y);
-  tft.setTextDatum(TL_DATUM);
+  drawLabelRow();
 
   // Title on one big line (it scrolls if it's too long), then artists in
   // whatever space is left above the art
@@ -1541,8 +1572,9 @@ bool drawArt(String url) {
     uint16_t w, h;
     TJpgDec.getJpgSize(&w, &h, buf, len);
     uint8_t scale = 1;
-    while (w / scale > ART_SIZE && scale < 8) scale *= 2;
+    while (w / (scale * 2) >= ART_SIZE && scale < 8) scale *= 2;  // never below ART_SIZE; tftOutput crops the rest
     TJpgDec.setJpgScale(scale);
+    artSrc = w / scale;
     xSemaphoreTake(tftLock, portMAX_DELAY);
     ok = page == PAGE_NOW_PLAYING;  // the user may have switched pages mid-download
     if (ok) {
@@ -1672,7 +1704,7 @@ void fetchNowPlaying() {
   JsonArray images = doc["item"]["album"]["images"];
   String artUrl;
   for (JsonObject img : images) {
-    if (img["width"] == ART_SIZE) {
+    if (img["width"] == 300) {
       artUrl = img["url"].as<String>();
       break;
     }
@@ -1730,7 +1762,7 @@ void gifDraw(GIFDRAW* d) {
   }
   if (!d->ucHasTransparency) {
     for (int i = 0; i < w; i++) gifLine[i] = d->pPalette[s[i]];
-    tft.setAddrWindow(x, y, w, 1);
+    tft.setAddrWindow(x + tft.getViewportX(), y + tft.getViewportY(), w, 1);  // raw window writes skip the viewport
     tft.pushPixels(gifLine, w);
     return;
   }
@@ -1740,7 +1772,7 @@ void gifDraw(GIFDRAW* d) {
     int start = i, n = 0;
     while (i < w && s[i] != d->ucTransparent) gifLine[n++] = d->pPalette[s[i++]];
     if (n) {
-      tft.setAddrWindow(x + start, y, n, 1);
+      tft.setAddrWindow(x + start + tft.getViewportX(), y + tft.getViewportY(), n, 1);
       tft.pushPixels(gifLine, n);
     }
   }
@@ -1895,6 +1927,34 @@ void playGifFrame() {
 
 // ---- Pages and touch ----
 
+// Caller holds tftLock
+void openGifPage() {
+  if (!openGif(gifDraw)) {
+    Serial.println("Not enough memory to open the GIF");
+    return;
+  }
+  page = PAGE_GIF;
+  gifPageDirty = false;
+  drawGifPage();
+  nextFrameAt = millis();
+}
+
+// Caller holds tftLock
+void openNowPlayingPage() {
+  closeGif();
+  page = PAGE_NOW_PLAYING;
+  tft.fillScreen(panelBg);
+  forceRedraw = true;
+}
+
+void logPage() {
+  Serial.printf("Page: %s (%s), free heap %u\n", page == PAGE_GIF ? "GIF" : "now playing",
+                landscape ? "landscape" : "portrait", ESP.getFreeHeap());
+  if (page == PAGE_NOW_PLAYING) xTaskNotifyGive(spotifyTaskHandle);  // redraw now, not at the next poll
+}
+
+// A tap: now playing, then the GIF page, then (with cycleOrientation) both again
+// in the other orientation
 void switchPage() {
   xSemaphoreTake(tftLock, portMAX_DELAY);
   stopLoading();
@@ -1904,45 +1964,33 @@ void switchPage() {
     return;
   }
   if (page == PAGE_NOW_PLAYING) {
-    if (openGif(gifDraw)) {
-      page = PAGE_GIF;
-      gifPageDirty = false;
-      drawGifPage();
-      nextFrameAt = millis();
-    } else {
-      Serial.println("Not enough memory to open the GIF");
-    }
+    openGifPage();
   } else {
     if (page == PAGE_GIF && cycleOrientation) {  // done with this orientation: flip to the other one
       landscape = !landscape;
       applyLayout();
       prefs.putBool("landscape", landscape);
     }
-    closeGif();
-    page = PAGE_NOW_PLAYING;
-    tft.fillScreen(panelBg);
-    forceRedraw = true;
+    openNowPlayingPage();
   }
   xSemaphoreGive(tftLock);
-  Serial.printf("Page: %s (%s), free heap %u\n", page == PAGE_GIF ? "GIF" : "now playing",
-                landscape ? "landscape" : "portrait", ESP.getFreeHeap());
-  if (page == PAGE_NOW_PLAYING) xTaskNotifyGive(spotifyTaskHandle);  // redraw now, not at the next poll
+  logPage();
 }
 
-void checkButton() {
-  static uint32_t downAt = 0;
-  static bool held = false;
-  bool down = digitalRead(BOOT_BUTTON) == LOW;
-  if (down && !downAt) {
-    downAt = millis();
-    held = false;
-  } else if (down && !held && millis() - downAt >= 1500) {
-    held = true;
-    if (page != PAGE_ACCOUNT) showAccountPage();
-  } else if (!down && downAt) {
-    if (!held && millis() - downAt > 30) switchPage();  // ignore contact bounce
-    downAt = 0;
+// From the settings page's On screen buttons
+void showPage(Page target) {
+  if (target == page || (page == PAGE_ACCOUNT && !hasAccount())) return;
+  if (target == PAGE_ACCOUNT) {
+    showAccountPage();
+    return;
   }
+  xSemaphoreTake(tftLock, portMAX_DELAY);
+  stopLoading();
+  marquee.on = false;
+  if (target == PAGE_GIF) openGifPage();
+  else openNowPlayingPage();
+  xSemaphoreGive(tftLock);
+  logPage();
 }
 
 // A tap anywhere switches pages; no calibration needed since position doesn't matter
@@ -2013,6 +2061,7 @@ void setup() {
   Serial.printf("\nSpotifyDesk, PSRAM: %u bytes\n", ESP.getPsramSize());
   prefs.begin("deskplayer");
   landscape = prefs.getBool("landscape", true);
+  flipped = prefs.getBool("flip", false);
   startOnGif = prefs.getBool("startGif", false);
   cycleOrientation = prefs.getBool("cycle", true);
   scrollTitles = prefs.getBool("scroll", true);
@@ -2031,8 +2080,9 @@ void setup() {
   TJpgDec.setCallback(tftOutput);
   tftLock = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(spinnerTask, "spinner", 3072, nullptr, 1, nullptr, 0);
-  pinMode(BOOT_BUTTON, INPUT_PULLUP);
-  bool addNetwork = buttonHeldAtBoot();
+  showLoading("Starting...", "");
+  bool addNetwork = prefs.getBool("addNet", false);  // asked for on the settings page
+  if (addNetwork) prefs.remove("addNet");
   setupTouch();
   gifLoopMs = measureGifLoop();
   Serial.printf("GIF loop: %u ms, %d beat(s)\n", gifLoopMs, GIF_BEATS_PER_LOOP);
@@ -2054,7 +2104,6 @@ void setup() {
 void loop() {
   server.handleClient();
   if (restartAt && (int32_t)(millis() - restartAt) >= 0) ESP.restart();
-  checkButton();
   checkTouch();
   if (page == PAGE_GIF) {
     playGifFrame();
