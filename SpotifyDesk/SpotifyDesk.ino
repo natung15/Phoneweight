@@ -146,6 +146,12 @@ int accountCount = 0, activeAccount = 0;
 volatile int pendingUse = -1, pendingRemove = -1;
 volatile bool activePlaying = false;  // the shown account is playing right now
 
+// Self-heal: after long runs the board can stop reaching Spotify (often memory
+// too fragmented for another TLS connection) and the screen sits on one song.
+// loop() and spotifyTask each watch the other, and a restart clears either.
+const uint32_t SPOTIFY_STUCK_MS = 5 * 60 * 1000UL, LOOP_STUCK_MS = 60 * 1000UL;
+volatile uint32_t lastPollOk = 0, lastLoopAt = 0;
+
 // Every network set up through the portal is kept (newest first, oldest dropped
 // past MAX_NETWORKS), and the board joins whichever of them is in range
 const int MAX_NETWORKS = 5;
@@ -462,6 +468,7 @@ void removeAccount(int i) {
 bool exchangeAuthCode(const String& code, Account& out) {
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(10);  // seconds; the default is 120
   HTTPClient http;
   http.begin(client, "https://accounts.spotify.com/api/token");
   http.setAuthorization(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET);
@@ -559,6 +566,7 @@ void fetchProfile(Account& a) {
   if (!ensureToken(a)) return;
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(10);
   HTTPClient http;
   http.begin(client, "https://api.spotify.com/v1/me");
   http.addHeader("Authorization", "Bearer " + a.access);
@@ -905,6 +913,7 @@ void checkOtherAccounts() {
   if (!ensureToken(a)) return;
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(10);
   HTTPClient http;
   http.begin(client, "https://api.spotify.com/v1/me/player/currently-playing");
   http.addHeader("Authorization", "Bearer " + a.access);
@@ -1080,11 +1089,13 @@ void waitForWiFi() {
 bool refreshFor(Account& a) {
   WiFiClientSecure client;
   client.setInsecure();  // starter only: skips TLS certificate checks
+  client.setHandshakeTimeout(10);
   HTTPClient http;
   http.begin(client, "https://accounts.spotify.com/api/token");
   http.setAuthorization(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET);
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   int code = http.POST("grant_type=refresh_token&refresh_token=" + a.refresh);
+  if (code > 0) lastPollOk = millis();  // a revoked token isn't fixed by restarting
   String body = http.getString();
   http.end();
   if (code != 200) {
@@ -1153,6 +1164,7 @@ int fetchBpmReccoBeats(const String& trackId) {
   if (trackId.isEmpty()) return 0;
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(10);
   HTTPClient http;
   http.begin(client, "https://api.reccobeats.com/v1/audio-features?ids=" + trackId);
   http.setConnectTimeout(3000);
@@ -1176,6 +1188,7 @@ int fetchBpmGetSongBpm(const String& title, const String& artist) {
   if (!strlen(GETSONGBPM_API_KEY)) return 0;
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(10);
   HTTPClient http;
   http.begin(client, String("https://api.getsong.co/search/?api_key=") + GETSONGBPM_API_KEY +
                          "&type=both&lookup=" + urlEncode("song:" + cleanTitle(title) + " artist:" + artist));
@@ -1710,15 +1723,20 @@ void fetchNowPlaying() {
     lastInfo = "";
   }
   activePlaying = false;
-  if (!hasAccount()) return;  // waiting for someone to sign in
+  if (!hasAccount()) {  // waiting for someone to sign in
+    lastPollOk = millis();
+    return;
+  }
   if (!ensureToken(active())) return;
 
   WiFiClientSecure client;
   client.setInsecure();
+  client.setHandshakeTimeout(10);
   HTTPClient http;
   http.begin(client, "https://api.spotify.com/v1/me/player/currently-playing");
   http.addHeader("Authorization", "Bearer " + active().access);
   int code = http.GET();
+  if (code > 0) lastPollOk = millis();  // Spotify answered, even if with an error
 
   if (code == 204) {  // nothing playing
     http.end();
@@ -1734,7 +1752,8 @@ void fetchNowPlaying() {
     return;
   }
   if (code != 200) {
-    Serial.printf("currently-playing failed: %d\n", code);
+    Serial.printf("currently-playing failed: %d (free heap %u, largest block %u)\n", code, ESP.getFreeHeap(),
+                  ESP.getMaxAllocHeap());
     http.end();
     return;
   }
@@ -2140,7 +2159,19 @@ void setupTouch() {
 
 void spotifyTask(void*) {
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED) waitForWiFi();
+    if (millis() - lastLoopAt > LOOP_STUCK_MS) {
+      Serial.println("Display loop stuck; restarting");
+      ESP.restart();
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+      waitForWiFi();
+      lastPollOk = millis();  // the outage isn't Spotify being stuck
+    }
+    static uint32_t heapLogAt = 0;
+    if (millis() - heapLogAt > 60000) {
+      heapLogAt = millis();
+      Serial.printf("Free heap %u, largest block %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    }
     handleAccountChanges();
     handleSignIn();
     fetchNowPlaying();
@@ -2208,12 +2239,18 @@ void setup() {
   } else {
     showAccountPage();
   }  // first run: stays up until someone signs in
+  lastPollOk = lastLoopAt = millis();
   xTaskCreatePinnedToCore(spotifyTask, "spotify", 12288, nullptr, 1, &spotifyTaskHandle, 0);
   setupWebServer();
 }
 
 // loop() handles touch and animation; all network work happens in spotifyTask
 void loop() {
+  lastLoopAt = millis();
+  if (WiFi.status() == WL_CONNECTED && millis() - lastPollOk > SPOTIFY_STUCK_MS) {
+    Serial.println("No answer from Spotify for 5 minutes; restarting");
+    ESP.restart();
+  }
   server.handleClient();
   if (restartAt && (int32_t)(millis() - restartAt) >= 0) ESP.restart();
   checkTouch();
