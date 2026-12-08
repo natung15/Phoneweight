@@ -171,6 +171,21 @@ struct {
   const GFXfont* font;
 } marquee;
 const int MARQUEE_GAP = 60, MARQUEE_PAUSE_MS = 3000, MARQUEE_STEP_MS = 20;
+
+// Landscape titles try these sizes in order, word-wrapped, until the whole
+// title fits; if none does, it goes on one line and scrolls as usual.
+const int MAX_TITLE_LINES = 4;
+const struct { const GFXfont* font; int maxLines; } TITLE_FITS[] = {
+  {&FreeSansBold18pt7b, 2},
+  {&FreeSansBold12pt7b, 3},
+  {&FreeSansBold9pt7b, MAX_TITLE_LINES},
+};
+struct TitleLayout {
+  const GFXfont* font = nullptr;  // nullptr: nothing fit, use drawTitle
+  int lines = 0, lineH = 0;
+  String text[MAX_TITLE_LINES];
+};
+TitleLayout fitTitle(const String& title, int maxW, int maxH);  // declared here so the IDE doesn't put it above TitleLayout
 volatile bool isPlaying = false, showWave = false;
 volatile int bpm = 0;  // 0 = unknown
 volatile bool bpmPending = false;  // looking up the current song's tempo
@@ -1208,6 +1223,55 @@ int wrapText(const String& s, int maxW, int maxLines, String* lines) {
   return n;
 }
 
+// Word-wrap s into at most maxLines lines of maxW pixels in the current font
+// without breaking a word or cutting anything off. Returns the number of
+// lines, or 0 if it doesn't fit that way.
+int wrapWhole(const String& s, int maxW, int maxLines, String* lines) {
+  if (maxLines < 1) return 0;
+  String text = s, line;
+  text.trim();
+  int n = 0, start = 0;
+  while (start < (int)text.length()) {
+    int sp = text.indexOf(' ', start);
+    if (sp < 0) sp = text.length();
+    String word = text.substring(start, sp);
+    start = sp + 1;
+    if (!word.length()) continue;  // runs of spaces
+    String joined = line.length() ? line + ' ' + word : word;
+    if (tft.textWidth(joined) <= maxW) {
+      line = joined;
+      continue;
+    }
+    if (!line.length() || n == maxLines - 1) return 0;  // word too wide, or out of lines
+    lines[n++] = line;
+    line = word;
+    if (tft.textWidth(line) > maxW) return 0;
+  }
+  if (!line.length()) return 0;
+  lines[n++] = line;
+  return n;
+}
+
+// The biggest TITLE_FITS size that shows all of title within maxW x maxH
+TitleLayout fitTitle(const String& title, int maxW, int maxH) {
+  TitleLayout t;
+  for (auto& f : TITLE_FITS) {
+    tft.setFreeFont(f.font);
+    int lineH = tft.fontHeight();
+    int n = wrapWhole(title, maxW, min(f.maxLines, maxH / lineH), t.text);
+    if (n) {
+      t.font = f.font;
+      t.lines = n;
+      t.lineH = lineH;
+      return t;
+    }
+  }
+  tft.setFreeFont(TITLE_FITS[0].font);  // one line, sized like the largest
+  t.lines = 1;
+  t.lineH = tft.fontHeight();
+  return t;
+}
+
 // Fill everything except the art itself with the tinted background
 void fillBackground() {
   int artRight = ART_X + ART_SIZE, artBottom = ART_Y + ART_SIZE;
@@ -1318,24 +1382,27 @@ void drawInfoLandscape(const String& title, const String& artist, const String& 
 
   drawLabelRow();
 
-  // Title on one big line (it scrolls if it's too long), then artists and album
+  // Title as big as it can be while showing all of it (it scrolls if it can't),
+  // leaving room for at least one small line of artists; then artists and album
   String artistLines[6], albumLines[2];
-  tft.setFreeFont(&FreeSansBold18pt7b);
-  int titleH = tft.fontHeight();
+  int top = TEXT_Y + 26, bottom = progressY() - 10;
+  tft.setFreeFont(&FreeSans9pt7b);
+  TitleLayout fit = fitTitle(title, TEXT_W, bottom - top - 6 - tft.fontHeight());
+  int titleH = fit.lines * fit.lineH;
+  int room = bottom - top - titleH - 6;  // left for artists and album
   const GFXfont* artistFont = &FreeSans12pt7b;
   tft.setFreeFont(artistFont);
   int nArtist = wrapText(artist, TEXT_W, 6, artistLines);
-  if (nArtist > 2) {
+  if (nArtist > 2 || nArtist * tft.fontHeight() > room) {
     artistFont = &FreeSans9pt7b;
     tft.setFreeFont(artistFont);
-    nArtist = wrapText(artist, TEXT_W, 3, artistLines);
+    nArtist = wrapText(artist, TEXT_W, constrain(room / tft.fontHeight(), 1, 3), artistLines);
   }
   int artistH = tft.fontHeight();
   tft.setFreeFont(&FreeSans9pt7b);
   int albumH = tft.fontHeight();
   int nAlbum = wrapText(album, TEXT_W, 1, albumLines);
 
-  int top = TEXT_Y + 26, bottom = progressY() - 10;
   int blockH = titleH + 6 + nArtist * artistH + (nAlbum ? 8 + albumH : 0);
   // Drop the album if everything doesn't fit
   if (blockH > bottom - top && nAlbum) {
@@ -1344,7 +1411,14 @@ void drawInfoLandscape(const String& title, const String& artist, const String& 
   }
   int y = top + max(0, (bottom - top - blockH) / 2);
 
-  drawTitle(title, TEXT_X, y, &FreeSansBold18pt7b);
+  if (fit.font) {
+    marquee.on = false;  // drawTitle would do this; the last song may have scrolled
+    tft.setFreeFont(fit.font);
+    tft.setTextColor(TFT_WHITE);
+    for (int i = 0; i < fit.lines; i++) tft.drawString(fit.text[i], TEXT_X, y + i * fit.lineH);
+  } else {
+    drawTitle(title, TEXT_X, y, TITLE_FITS[0].font);
+  }
   y += titleH + 6;
   tft.setFreeFont(artistFont);
   tft.setTextColor(SPOTIFY_GREY);
