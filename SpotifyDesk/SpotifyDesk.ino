@@ -154,6 +154,7 @@ int savedCount = 0;
 WiFiMulti wifiMulti;
 
 bool nothingShown = false;  // the "Nothing playing" screen is up
+bool unknownShown = false;  // the "Playing on Spotify" screen (no track info) is up; nothingShown is set too
 String currentArtUrl, lastInfo, bpmKey;
 String curTitle, curArtist;  // shared with the GIF page; guarded by tftLock
 // Playback position, for the progress bar (landscape)
@@ -1568,14 +1569,38 @@ void drawClockScreen() {
 
 // Runs on spotifyTask
 void showIdleScreen() {
-  if (nothingShown || page != PAGE_NOW_PLAYING) return;
+  if ((nothingShown && !unknownShown) || page != PAGE_NOW_PLAYING) return;
   xSemaphoreTake(tftLock, portMAX_DELAY);
   clockShown = false;
+  unknownShown = false;
   if (idleClock && clockReady()) drawClockScreen();
   else drawStatus("Nothing playing", "", "Play something on Spotify and it shows up here");
   nothingShown = true;
   xSemaphoreGive(tftLock);
   currentArtUrl = "";  // so the next song redraws over this whole screen
+  lastInfo = "";
+}
+
+// Something is playing that Spotify won't describe: a music video, an ad, or
+// the DJ talking. Clears the last song off both pages. Runs on spotifyTask.
+void showUnknownScreen(const char* type) {
+  String key = String("?") + type;
+  if (key != bpmKey) {
+    xSemaphoreTake(tftLock, portMAX_DELAY);
+    bpmKey = key;
+    bpm = 0;
+    bpmPending = false;
+    curTitle = "Playing on Spotify";
+    curArtist = "";
+    gifPageDirty = true;
+    xSemaphoreGive(tftLock);
+  }
+  if (unknownShown || page != PAGE_NOW_PLAYING) return;
+  xSemaphoreTake(tftLock, portMAX_DELAY);
+  drawStatus("Playing on Spotify", "", "Spotify doesn't share details for music videos, ads or the DJ's voice. The next song shows up here.");
+  nothingShown = unknownShown = true;
+  xSemaphoreGive(tftLock);
+  currentArtUrl = "";
   lastInfo = "";
 }
 
@@ -1680,7 +1705,7 @@ String songKey(const String& title, const String& artist) {
 void fetchNowPlaying() {
   if (forceRedraw) {
     forceRedraw = false;
-    nothingShown = false;
+    nothingShown = unknownShown = false;
     currentArtUrl = "";
     lastInfo = "";
   }
@@ -1719,6 +1744,7 @@ void fetchNowPlaying() {
   // Keep only the fields we use; the full response is several KB
   JsonDocument filter;
   filter["is_playing"] = true;
+  filter["currently_playing_type"] = true;
   filter["item"]["id"] = true;
   filter["item"]["name"] = true;
   filter["item"]["artists"][0]["name"] = true;
@@ -1734,8 +1760,20 @@ void fetchNowPlaying() {
     Serial.printf("JSON error: %s\n", err.c_str());
     return;
   }
+  // Music videos, ads and the DJ's voice come back with no item. Don't leave
+  // the last song up with its wave and progress bar still running.
   if (doc["item"].isNull()) {
-    Serial.println("No track info (ad or podcast?)");
+    const char* type = doc["currently_playing_type"] | "unknown";
+    Serial.printf("No track info (type: %s)\n", type);
+    isPlaying = doc["is_playing"] | false;
+    activePlaying = isPlaying;  // so auto-switch doesn't jump to another account
+    progressMs = durationMs = 0;
+    if (isPlaying) {
+      pausedSince = 0;
+      showUnknownScreen(type);
+    } else if (idleClock || lastInfo.isEmpty()) {
+      showIdleScreen();  // paused with nothing to show: same as nothing playing
+    }
     return;
   }
 
@@ -1787,7 +1825,7 @@ void fetchNowPlaying() {
 
   // Art first: it sets the background colour the text panel is drawn on.
   // Skipped on the GIF page; switching back forces a full redraw.
-  if (page == PAGE_NOW_PLAYING && (artUrl != currentArtUrl || songKey(title, artist) != lastInfo)) nothingShown = false;
+  if (page == PAGE_NOW_PLAYING && (artUrl != currentArtUrl || songKey(title, artist) != lastInfo)) nothingShown = unknownShown = false;
   bool newArt = page == PAGE_NOW_PLAYING && artUrl.length() && artUrl != currentArtUrl && drawArt(artUrl);
   if (newArt) currentArtUrl = artUrl;
 
@@ -2191,10 +2229,10 @@ void loop() {
     xSemaphoreGive(tftLock);
   }
   static uint32_t clockCheck = 0;
-  if (page == PAGE_NOW_PLAYING && nothingShown && idleClock && millis() - clockCheck >= 1000) {
+  if (page == PAGE_NOW_PLAYING && nothingShown && !unknownShown && idleClock && millis() - clockCheck >= 1000) {
     clockCheck = millis();
     xSemaphoreTake(tftLock, portMAX_DELAY);
-    if (page == PAGE_NOW_PLAYING && nothingShown && clockReady()) {
+    if (page == PAGE_NOW_PLAYING && nothingShown && !unknownShown && clockReady()) {
       if (clockShown) drawClockTime();
       else drawClockScreen();  // the time just arrived; swap "Nothing playing" for the clock
     }
