@@ -31,6 +31,7 @@ TFT_eSPI tft;
 struct Account {  // a signed-in Spotify account
   String id, name, refresh, access;
   uint32_t fetchedAt = 0, ttl = 0;
+  uint32_t refreshWaitFrom = 0, refreshWaitMs = 0;  // after Spotify refuses a refresh
   bool profileTried = false;
 };
 uint32_t pausedSince = 0;  // idle screen
@@ -117,7 +118,12 @@ void applyLayout() {
 }
 
 const uint32_t WAVE_FRAME_MS = 80;
-const uint32_t POLL_MS = 3000;  // also polls right after a song should end
+// Spotify counts every request against the app's rate limit, so poll only as
+// often as the screen needs. Switching back to the now-playing page polls at once.
+const uint32_t POLL_MS = 5000;  // while playing; also polls right after a song should end
+const uint32_t IDLE_POLL_MS = 15000, LONG_IDLE_POLL_MS = 60000;  // paused or nothing playing
+const uint32_t LONG_IDLE_AFTER_MS = 10 * 60 * 1000UL;
+const uint32_t REFRESH_RETRY_MS = 5 * 60 * 1000UL;  // after a refused token refresh
 const uint16_t TOUCH_Z_MIN = 600;  // raw touch pressure that counts as a tap
 
 // Spotify polling runs as its own task on core 0 so the wave and GIF keep moving
@@ -151,6 +157,15 @@ volatile bool activePlaying = false;  // the shown account is playing right now
 // loop() and spotifyTask each watch the other, and a restart clears either.
 const uint32_t SPOTIFY_STUCK_MS = 5 * 60 * 1000UL, LOOP_STUCK_MS = 60 * 1000UL;
 volatile uint32_t lastPollOk = 0, lastLoopAt = 0;
+
+// Spotify's rate limit covers the whole app, every account together. After a
+// 429 all Spotify calls wait as long as it asks; polling through it keeps the
+// limit in place. Dropped connections and server errors back off from 5 s up
+// to a minute, short enough for the stuck-Spotify restart to still fire.
+// Only spotifyTask uses these.
+uint32_t backoffFrom = 0, backoffMs = 0;
+int failStreak = 0;
+bool rateLimited = false;
 
 // Every network set up through the portal is kept (newest first, oldest dropped
 // past MAX_NETWORKS), and the board joins whichever of them is in range
@@ -464,17 +479,49 @@ void removeAccount(int i) {
   else if (wasActive) activateAccount(activeAccount);
 }
 
+// Every Spotify call: TLS without certificate checks (starter only), a short
+// handshake (the default is 120 s), and Retry-After kept for noteSpotifyResult
+void beginSpotify(WiFiClientSecure& client, HTTPClient& http, const String& url) {
+  client.setInsecure();
+  client.setHandshakeTimeout(10);
+  http.begin(client, url);
+  static const char* keep[] = {"Retry-After"};
+  http.collectHeaders(keep, 1);
+}
+
+// Call after every Spotify request, before http.end()
+void noteSpotifyResult(HTTPClient& http, int code) {
+  if (code > 0) lastPollOk = millis();  // Spotify answered, even if with an error
+  backoffFrom = millis();
+  if (code == 429) {
+    long secs = constrain(http.header("Retry-After").toInt(), 5L, 24 * 3600L);
+    Serial.printf("Spotify rate limit: pausing requests for %ld s\n", secs);
+    rateLimited = true;
+    backoffMs = secs * 1000;
+  } else if (code <= 0 || code >= 500) {
+    rateLimited = false;
+    backoffMs = min(5000UL << min(failStreak++, 4), 60000UL);
+  } else {
+    rateLimited = false;
+    failStreak = 0;
+    backoffMs = 0;
+  }
+}
+
+bool spotifyWaiting() {
+  return millis() - backoffFrom < backoffMs;
+}
+
 // Swap the one-time code from Spotify's sign-in page for tokens
 bool exchangeAuthCode(const String& code, Account& out) {
   WiFiClientSecure client;
-  client.setInsecure();
-  client.setHandshakeTimeout(10);  // seconds; the default is 120
   HTTPClient http;
-  http.begin(client, "https://accounts.spotify.com/api/token");
+  beginSpotify(client, http, "https://accounts.spotify.com/api/token");
   http.setAuthorization(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET);
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   int status = http.POST("grant_type=authorization_code&code=" + urlEncode(code) +
                          "&redirect_uri=" + urlEncode(SPOTIFY_REDIRECT));
+  noteSpotifyResult(http, status);
   String body = http.getString();
   http.end();
   JsonDocument doc;
@@ -565,12 +612,12 @@ void fetchProfile(Account& a) {
   a.profileTried = true;
   if (!ensureToken(a)) return;
   WiFiClientSecure client;
-  client.setInsecure();
-  client.setHandshakeTimeout(10);
   HTTPClient http;
-  http.begin(client, "https://api.spotify.com/v1/me");
+  beginSpotify(client, http, "https://api.spotify.com/v1/me");
   http.addHeader("Authorization", "Bearer " + a.access);
-  if (http.GET() == 200) {
+  int code = http.GET();
+  noteSpotifyResult(http, code);
+  if (code == 200) {
     JsonDocument filter;
     filter["display_name"] = true;
     filter["id"] = true;
@@ -904,20 +951,19 @@ void handleAccountChanges() {
 void checkOtherAccounts() {
   static int next = 0;
   static uint32_t lastCheck = 0;
-  if (!autoSwitch || accountCount < 2 || activePlaying) return;
-  if (lastCheck && millis() - lastCheck < 15000) return;  // keep the shown account's polls quick
+  if (!autoSwitch || accountCount < 2 || activePlaying || spotifyWaiting()) return;
+  if (lastCheck && millis() - lastCheck < 60000) return;  // each check is another request
   lastCheck = millis();
   int j = next++ % accountCount;
   if (j == activeAccount) j = next++ % accountCount;
   Account& a = accounts[j];
   if (!ensureToken(a)) return;
   WiFiClientSecure client;
-  client.setInsecure();
-  client.setHandshakeTimeout(10);
   HTTPClient http;
-  http.begin(client, "https://api.spotify.com/v1/me/player/currently-playing");
+  beginSpotify(client, http, "https://api.spotify.com/v1/me/player/currently-playing");
   http.addHeader("Authorization", "Bearer " + a.access);
   int code = http.GET();
+  noteSpotifyResult(http, code);
   bool playing = false;
   if (code == 200) {
     JsonDocument filter;
@@ -1088,20 +1134,23 @@ void waitForWiFi() {
 
 bool refreshFor(Account& a) {
   WiFiClientSecure client;
-  client.setInsecure();  // starter only: skips TLS certificate checks
-  client.setHandshakeTimeout(10);
   HTTPClient http;
-  http.begin(client, "https://accounts.spotify.com/api/token");
+  beginSpotify(client, http, "https://accounts.spotify.com/api/token");
   http.setAuthorization(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET);
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   int code = http.POST("grant_type=refresh_token&refresh_token=" + a.refresh);
-  if (code > 0) lastPollOk = millis();  // a revoked token isn't fixed by restarting
+  noteSpotifyResult(http, code);
   String body = http.getString();
   http.end();
   if (code != 200) {
     Serial.printf("Token refresh failed: %d %s\n", code, body.c_str());
+    if (code >= 400 && code < 500 && code != 429) {  // refused (access revoked?): don't ask every poll
+      a.refreshWaitFrom = millis();
+      a.refreshWaitMs = REFRESH_RETRY_MS;
+    }
     return false;
   }
+  a.refreshWaitMs = 0;
   JsonDocument doc;
   if (deserializeJson(doc, body)) return false;
   a.access = doc["access_token"].as<String>();
@@ -1119,7 +1168,12 @@ bool tokenValid(const Account& a) {
 }
 
 bool ensureToken(Account& a) {
-  return tokenValid(a) || refreshFor(a);
+  if (tokenValid(a)) return true;
+  if (millis() - a.refreshWaitFrom < a.refreshWaitMs) {
+    lastPollOk = millis();  // Spotify refused it; restarting won't help
+    return false;
+  }
+  return refreshFor(a);
 }
 
 String urlEncode(const String& s) {
@@ -1727,16 +1781,14 @@ void fetchNowPlaying() {
     lastPollOk = millis();
     return;
   }
-  if (!ensureToken(active())) return;
+  if (spotifyWaiting() || !ensureToken(active())) return;
 
   WiFiClientSecure client;
-  client.setInsecure();
-  client.setHandshakeTimeout(10);
   HTTPClient http;
-  http.begin(client, "https://api.spotify.com/v1/me/player/currently-playing");
+  beginSpotify(client, http, "https://api.spotify.com/v1/me/player/currently-playing");
   http.addHeader("Authorization", "Bearer " + active().access);
   int code = http.GET();
-  if (code > 0) lastPollOk = millis();  // Spotify answered, even if with an error
+  noteSpotifyResult(http, code);
 
   if (code == 204) {  // nothing playing
     http.end();
@@ -2172,6 +2224,7 @@ void spotifyTask(void*) {
       heapLogAt = millis();
       Serial.printf("Free heap %u, largest block %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     }
+    if (rateLimited && spotifyWaiting()) lastPollOk = millis();  // holding off on purpose, not stuck
     handleAccountChanges();
     handleSignIn();
     fetchNowPlaying();
@@ -2182,18 +2235,22 @@ void spotifyTask(void*) {
       if (startOnGif && page == PAGE_NOW_PLAYING) switchPage();
     }
     checkOtherAccounts();
-    for (int i = 0; i < accountCount; i++)  // names for accounts saved by older firmware
+    for (int i = 0; i < accountCount && !spotifyWaiting(); i++)  // names for accounts saved by older firmware
       if (accounts[i].id.isEmpty() && !accounts[i].profileTried) {
         fetchProfile(accounts[i]);
         saveAccounts();
         break;
       }
     // Next poll: the usual interval, or just after the song should end so the
-    // next one shows up straight away. A page switch or sign-in wakes it early.
-    uint32_t wait = POLL_MS;
+    // next one shows up straight away. With nothing playing it slows down, more
+    // so after a while. A page switch or sign-in wakes it early.
+    static uint32_t lastPlayingAt = millis();
+    if (activePlaying) lastPlayingAt = millis();
+    uint32_t wait = millis() - lastPlayingAt < LONG_IDLE_AFTER_MS ? IDLE_POLL_MS : LONG_IDLE_POLL_MS;
+    if (activePlaying) wait = POLL_MS;
     if (activePlaying && durationMs) {
       uint32_t pos = progressMs + (millis() - progressAt);
-      if (pos < durationMs) wait = constrain(durationMs - pos + 400, 500UL, (unsigned long)POLL_MS);
+      if (pos < durationMs) wait = constrain(durationMs - pos + 400, 1500UL, (unsigned long)POLL_MS);
     }
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait));
   }
