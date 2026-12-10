@@ -54,6 +54,7 @@ bool autoSwitch = false;       // show whichever saved Spotify account is playin
 bool tintBackground = true;    // now-playing background takes the album art's colour
 bool showWaveBars = true;      // animated wave under the song
 bool idleClock = true;         // clock when nothing has played for a while
+bool phoneSensor = false;      // sleep while the phone's away and nothing plays (see PHONE_SENSOR_PIN)
 bool use24h = false;
 int tzIndex = 4;               // TIME_ZONES entry; Eastern by default
 
@@ -166,6 +167,19 @@ volatile uint32_t lastPollOk = 0, lastLoopAt = 0;
 uint32_t backoffFrom = 0, backoffMs = 0;
 int failStreak = 0;
 bool rateLimited = false;
+
+// Phone sensor: a "Flying Fish" IR obstacle module aimed at where the phone
+// sits. Wire VCC to 3.3V, GND to GND and OUT to PHONE_SENSOR_PIN; its OUT goes
+// LOW when something is in range, set with the module's trim pot. Turned on
+// from the settings page. With the phone there the display stays responsive.
+// With no phone and nothing playing for SLEEP_AFTER_MS it falls asleep: the
+// clock stays up and Spotify isn't asked anything until the phone comes back.
+const int PHONE_SENSOR_PIN = 27;
+const bool PHONE_SENSOR_ACTIVE_LOW = true;
+const uint32_t PHONE_SETTLE_MS = 300;  // a reading has to hold this long to count
+const uint32_t SLEEP_AFTER_MS = 2 * 60 * 1000UL;
+volatile bool phonePresent = false;  // set by loop()
+volatile bool asleep = false;        // set by spotifyTask
 
 // Every network set up through the portal is kept (newest first, oldest dropped
 // past MAX_NETWORKS), and the board joins whichever of them is in range
@@ -721,6 +735,11 @@ String settingsPage(const String& notice) {
   page += toggleRow("sync", "Dance to the beat", "Match the song's BPM, with beat dots", syncGifToBpm);
   page += "</div><h3>When idle</h3><div class='card'>";
   page += toggleRow("clock", "Show a clock", "After 5 minutes paused, or when nothing's playing", idleClock);
+  page += toggleRow("phone", "Phone sensor",
+                    !phoneSensor   ? "Sleep with just the clock while your phone's away and nothing's playing"
+                    : phonePresent ? "Phone detected"
+                                   : "No phone detected",
+                    phoneSensor);
   page += toggleRow("h24", "24-hour time", "", use24h);
   page += "<label class='row'><span>Time zone</span><select name='tz'>";
   for (int i = 0; i < TIME_ZONE_COUNT; i++)
@@ -785,6 +804,7 @@ void applySettingsForm() {
   tintBackground = server.hasArg("tint");
   showWaveBars = server.hasArg("wave");
   idleClock = server.hasArg("clock");
+  phoneSensor = server.hasArg("phone");
   use24h = server.hasArg("h24");
   int tz = constrain((int)server.arg("tz").toInt(), 0, TIME_ZONE_COUNT - 1);
   if (tz != tzIndex) {
@@ -796,6 +816,7 @@ void applySettingsForm() {
   prefs.putBool("tint", tintBackground);
   prefs.putBool("wave", showWaveBars);
   prefs.putBool("clock", idleClock);
+  prefs.putBool("phone", phoneSensor);
   prefs.putBool("h24", use24h);
   prefs.putUChar("tz", tzIndex);
   clockMinute = -1;  // redraw the clock in the new format
@@ -1648,6 +1669,22 @@ void showIdleScreen() {
   lastInfo = "";
 }
 
+// Asleep: the clock, whatever the idle clock setting says. Runs on spotifyTask.
+void showSleepScreen() {
+  xSemaphoreTake(tftLock, portMAX_DELAY);
+  unknownShown = false;
+  if (clockReady()) {
+    drawClockScreen();
+  } else {
+    clockShown = false;  // loop() swaps in the clock once the time arrives
+    drawStatus("Asleep", "", "Put your phone back to wake the display");
+  }
+  nothingShown = true;
+  xSemaphoreGive(tftLock);
+  currentArtUrl = "";
+  lastInfo = "";
+}
+
 // Something is playing that Spotify won't describe: a music video, an ad, or
 // the DJ talking. Clears the last song off both pages. Runs on spotifyTask.
 void showUnknownScreen(const char* type) {
@@ -2209,6 +2246,47 @@ void setupTouch() {
 #endif
 }
 
+// Reads the phone sensor and wakes spotifyTask when the phone comes back. Runs on loop().
+void checkPhoneSensor() {
+  static uint32_t lastRead = 0, changedAt = 0;
+  static bool reading = false;
+  if (!phoneSensor || millis() - lastRead < 50) return;
+  lastRead = millis();
+  bool now = digitalRead(PHONE_SENSOR_PIN) == (PHONE_SENSOR_ACTIVE_LOW ? LOW : HIGH);
+  if (now != reading) {
+    reading = now;
+    changedAt = millis();
+  }
+  if (reading == phonePresent || millis() - changedAt < PHONE_SETTLE_MS) return;
+  phonePresent = reading;
+  Serial.println(phonePresent ? "Phone sensor: phone detected" : "Phone sensor: no phone");
+  if (phonePresent) xTaskNotifyGive(spotifyTaskHandle);  // wake up and check Spotify now
+}
+
+// Falls asleep when the phone's away and nothing has played for SLEEP_AFTER_MS;
+// wakes when the phone's back, the sensor's turned off, or a page is picked on
+// the settings page. Runs on spotifyTask; returns true while asleep.
+bool updateSleep() {
+  static uint32_t busyAt = millis();
+  static Page pageBeforeSleep = PAGE_NOW_PLAYING;
+  bool busy = !phoneSensor || phonePresent || activePlaying || !hasAccount() || page == PAGE_ACCOUNT ||
+              (asleep && page != PAGE_NOW_PLAYING);
+  if (busy) busyAt = millis();
+  if (asleep && busy) {
+    asleep = false;
+    Serial.println("Waking up");
+    if (pageBeforeSleep == PAGE_GIF && page == PAGE_NOW_PLAYING) showPage(PAGE_GIF);
+    forceRedraw = true;  // replace the clock with whatever's playing
+  } else if (!asleep && millis() - busyAt > SLEEP_AFTER_MS) {
+    asleep = true;
+    pageBeforeSleep = page;
+    Serial.println("No phone and nothing playing; sleeping until the phone's back");
+    if (page != PAGE_NOW_PLAYING) showPage(PAGE_NOW_PLAYING);
+    showSleepScreen();
+  }
+  return asleep;
+}
+
 void spotifyTask(void*) {
   for (;;) {
     if (millis() - lastLoopAt > LOOP_STUCK_MS) {
@@ -2227,6 +2305,11 @@ void spotifyTask(void*) {
     if (rateLimited && spotifyWaiting()) lastPollOk = millis();  // holding off on purpose, not stuck
     handleAccountChanges();
     handleSignIn();
+    if (updateSleep()) {  // no Spotify requests until something wakes it
+      lastPollOk = millis();
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(LONG_IDLE_POLL_MS));
+      continue;
+    }
     fetchNowPlaying();
     if (loadingActive && page == PAGE_NOW_PLAYING) showIdleScreen();  // first poll had nothing to draw
     static bool started = false;
@@ -2243,10 +2326,11 @@ void spotifyTask(void*) {
       }
     // Next poll: the usual interval, or just after the song should end so the
     // next one shows up straight away. With nothing playing it slows down, more
-    // so after a while. A page switch or sign-in wakes it early.
+    // so after a while unless the phone sensor is on (it sleeps instead). A page
+    // switch, sign-in or the phone coming back wakes it early.
     static uint32_t lastPlayingAt = millis();
     if (activePlaying) lastPlayingAt = millis();
-    uint32_t wait = millis() - lastPlayingAt < LONG_IDLE_AFTER_MS ? IDLE_POLL_MS : LONG_IDLE_POLL_MS;
+    uint32_t wait = phoneSensor || millis() - lastPlayingAt < LONG_IDLE_AFTER_MS ? IDLE_POLL_MS : LONG_IDLE_POLL_MS;
     if (activePlaying) wait = POLL_MS;
     if (activePlaying && durationMs) {
       uint32_t pos = progressMs + (millis() - progressAt);
@@ -2271,6 +2355,7 @@ void setup() {
   tintBackground = prefs.getBool("tint", true);
   showWaveBars = prefs.getBool("wave", true);
   idleClock = prefs.getBool("clock", true);
+  phoneSensor = prefs.getBool("phone", false);
   use24h = prefs.getBool("h24", false);
   tzIndex = min((int)prefs.getUChar("tz", 4), TIME_ZONE_COUNT - 1);
   tft.init();
@@ -2284,6 +2369,7 @@ void setup() {
   bool addNetwork = prefs.getBool("addNet", false);  // asked for on the settings page
   if (addNetwork) prefs.remove("addNet");
   setupTouch();
+  pinMode(PHONE_SENSOR_PIN, INPUT_PULLUP);  // reads as "no phone" with nothing attached
   gifLoopMs = measureGifLoop();
   Serial.printf("GIF loop: %u ms, %d beat(s)\n", gifLoopMs, GIF_BEATS_PER_LOOP);
   loadAccounts();
@@ -2311,6 +2397,7 @@ void loop() {
   server.handleClient();
   if (restartAt && (int32_t)(millis() - restartAt) >= 0) ESP.restart();
   checkTouch();
+  checkPhoneSensor();
   if (page == PAGE_GIF) {
     playGifFrame();
   } else if (page == PAGE_NOW_PLAYING && showWave && !nothingShown && millis() - lastFrame >= WAVE_FRAME_MS) {
@@ -2323,7 +2410,8 @@ void loop() {
     xSemaphoreGive(tftLock);
   }
   static uint32_t clockCheck = 0;
-  if (page == PAGE_NOW_PLAYING && nothingShown && !unknownShown && idleClock && millis() - clockCheck >= 1000) {
+  if (page == PAGE_NOW_PLAYING && nothingShown && !unknownShown && (idleClock || asleep) &&
+      millis() - clockCheck >= 1000) {
     clockCheck = millis();
     xSemaphoreTake(tftLock, portMAX_DELAY);
     if (page == PAGE_NOW_PLAYING && nothingShown && !unknownShown && clockReady()) {
